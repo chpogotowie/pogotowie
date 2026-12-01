@@ -22,6 +22,36 @@ const TEXT = {
   outside: ['Niestety, podany adres nie znajduje się w obszarze naszej obsługi.', 'Unfortunately, the address is outside our service area.'],
 };
 
+const IDENTITY_TITLES = new Set('dr doktora doktor ks ksiedza ksiadz sw swietego swietej gen generala general prof profesora profesor im imienia kard kardynala bp biskupa pralata mjr majora plk pulkownika kpt kapitana por porucznika inz inzyniera'.split(' '));
+const IDENTITY_GIVEN_NAMES = new Set('adam adama antoni antoniego jan jana jozef jozefa juliusz juliusza jurij jurija maria marii piotr piotra roman romana stanislaw stanislawa teodor teodora walerian waleriana wiktor wiktora wincenty wincentego witold witolda wojciech wojciecha'.split(' '));
+const identityStreetTokens = street => normalize(street)
+  .replace(/^(?:ul|ulica|al|aleja|aleje|pl|plac|os|osiedle|street)\s+/, '')
+  .split(' ').filter(token => token && !IDENTITY_TITLES.has(token));
+
+function samePhysicalAddress(a, b) {
+  if (!a || !b || !sameAddress(a, b)) return false;
+  const left = identityStreetTokens(a.street), right = identityStreetTokens(b.street);
+  // Suffix aliases must never erase the number in "1 Maja" or "3 Maja".
+  if (left.filter(token => /\d/.test(token)).join(' ') !== right.filter(token => /\d/.test(token)).join(' ')) return false;
+  if (left.length === right.length) return left.every((token, index) => token === right[index]);
+  const [shorter, longer] = left.length < right.length ? [left, right] : [right, left];
+  if (!shorter.length || !shorter.every((token, index) => token === longer[longer.length - shorter.length + index])) return false;
+  // Only a known given name can expand a surname alias. Distinct full names
+  // remain distinct addresses even if both share a shorter surname alias.
+  return longer.slice(0, longer.length - shorter.length).every(token => IDENTITY_GIVEN_NAMES.has(token))
+    && shorter.some(token => /[a-z]/.test(token) && !/^(?:i|ii|iii|iv|v|vi|vii|viii|ix|x)$/.test(token));
+}
+
+function uniqueLiteralCandidate(parsed) {
+  const candidates = parsed.candidates.filter(candidate => !candidate.approximate && samePhysicalAddress(candidate, parsed.data));
+  if (!candidates.length) return null;
+  // Pairwise comparison prevents a short alias from bridging two different
+  // streets named after people who share a surname. Unrelated fuzzy suggestions
+  // do not make an explicitly provided, known address uncertain.
+  if (!candidates.every((candidate, index) => candidates.slice(index + 1).every(other => samePhysicalAddress(candidate, other)))) return null;
+  return candidates[0];
+}
+
 function createApp({ env = process.env, http = axios, addresses = loadAddresses(), logger = console } = {}) {
   const app = express();
   app.use(express.urlencoded({ extended: false })); app.use(express.json());
@@ -68,13 +98,15 @@ function createApp({ env = process.env, http = axios, addresses = loadAddresses(
   }
   function report(s, source) {
     const p = s.parsed;
-    const uncertain = !p.confirmed || p.issues.length > 0 || p.companyConflict;
+    const uncertain = !p.confirmed || p.issues.length > 0;
     const firma = p.confirmed && !uncertain ? p.candidate?.company : null;
     const served = uncertain ? 'NIEUSTALONE' : firma ? 'TAK' : 'NIE';
+    const companies = p.candidate ? [...new Set(p.candidates.filter(a => samePhysicalAddress(a, p.candidate)).map(a => a.company))] : [];
     const data = p.confirmed && p.candidate ? { ...p.data, ...p.candidate } : p.data;
     const adres = formatAddress(data);
     const text = `Nowe zgłoszenie (${source}):\nFirma: ${firma || 'NIEZNANA'}\nTelefon: ${s.callerPhone}\nAdres: ${adres}\nAwaria: ${p.data.problem || 'BRAK'}\nObsługiwany: ${served}`
-      + (uncertain ? `\nNiepewność: ${[...p.issues, ...(p.companyConflict ? ['sprzeczne przypisanie firm w bazie'] : []), ...(!p.confirmed ? ['adres niepotwierdzony'] : [])].join('; ')}` : '')
+      + (companies.length > 1 ? `\nInformacja: ten sam adres występuje w kilku listach firm: ${companies.join(', ')}` : '')
+      + (uncertain ? `\nNiepewność: ${[...p.issues, ...(!p.confirmed ? ['adres niepotwierdzony'] : [])].join('; ')}` : '')
       + (source === 'SMS' ? `\nOryginalny SMS: ${p.original.text}`
         : `\nOryginalne miasto: ${p.original.city}\nOryginalna ulica i numery: ${p.original.street}\nOryginalny opis awarii: ${p.original.problem}`);
     return { text, firma, served, adres };
@@ -199,9 +231,9 @@ function createApp({ env = process.env, http = axios, addresses = loadAddresses(
     else if (!p) redirect(xml, '/voice/awaria');
     else if (req.body.Digits === '1') {
       p.confirmed = true;
-      // Contradictory company ownership cannot be settled by an address keypress.
+      // Multiple company rows are informational: the physical address is served.
       if (p.candidate) p.companyConflict = p.candidates.some(a => a.company !== p.candidate.company
-        && sameAddress(a, p.candidate));
+        && samePhysicalAddress(a, p.candidate));
       finish(xml, s);
     } else if (req.body.Digits === '2') {
       p.confirmationAttempts = 0;
@@ -243,7 +275,11 @@ function createApp({ env = process.env, http = axios, addresses = loadAddresses(
           p.issues.push('nazwy adresu odczytane przez AI nie występują dosłownie w SMS');
         if (p.data.number && !new RegExp(`(^|[^0-9a-z])${p.data.number}($|[^0-9a-z])`, 'i').test(literal))
           p.issues.push('numer budynku z SMS wymaga weryfikacji');
-        if (p.candidates.length === 1 && !p.candidates[0].approximate && p.issues.length === 0) { p.candidate = p.candidates[0]; p.confirmed = true; }
+        const candidate = uniqueLiteralCandidate(p);
+        if (candidate && p.issues.length === 0) {
+          p.candidate = candidate; p.confirmed = true;
+          p.companyConflict = p.candidates.some(a => a.company !== candidate.company && samePhysicalAddress(a, candidate));
+        }
         else if (!p.candidates.length && p.issues.length === 0) p.confirmed = true;
       } catch (err) {
         safeLog('AI SMS', err);

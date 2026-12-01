@@ -1,8 +1,9 @@
 # Bot pogotowia: wdrożenie i weryfikacja
 
-Zmiana powstała na bazie `main`, commit `fca809c`, w gałęzi
-`codex/language-address-confirmation`. Nie zmienia plików `adresy/` ani przypisań
-firm. `Pacoca_fixed.sol` jest poza zakresem zmiany.
+Poprawka kierowania zgłoszeń powstała na bazie `main`, commit `bd5a11f`, w gałęzi
+`codex/route-listed-addresses-2026-12-01`. Zachowuje istniejącą obsługę języków
+i potwierdzania adresów. Nie zmienia plików `adresy/` ani przypisań firm.
+`Pacoca_fixed.sol` jest poza zakresem zmiany.
 
 ## Co zmienia kod
 
@@ -23,8 +24,10 @@ firm. `Pacoca_fixed.sol` jest poza zakresem zmiany.
 - Bot odczytuje adres i oczekuje DTMF: 1 potwierdza, 2 wybiera następny możliwy
   adres lub rozpoczyna jedną poprawkę, 3 zapisuje zgłoszenie jako niepewne.
   Po dwóch pustych/błędnych odpowiedziach zapisuje niepewne zgłoszenie.
-- Firma zostaje przypisana dopiero po potwierdzeniu. Sprzeczne przypisania
-  tej samej nieruchomości do kilku firm pozostają do ręcznej weryfikacji.
+- Firma zostaje przypisana dopiero po potwierdzeniu. Obecność tego samego adresu
+  przy kilku firmach nie oznacza niepewnej obsługi: poprawny, potwierdzony adres
+  z dowolnej listy ma status TAK i trafia do ALL oraz WORKERS. Informacja
+  o kilku przypisaniach firm jest tylko uwagą do zgłoszenia.
 - Telegram zachowuje pola Firma, Telefon, Adres, Awaria i Obsługiwany.
   Dla niepotwierdzonych/niepełnych danych: Firma NIEZNANA, Obsługiwany NIEUSTALONE,
   dodatkowo przyczyna niepewności. Zachowywana jest również oryginalna treść
@@ -37,12 +40,23 @@ firm. `Pacoca_fixed.sol` jest poza zakresem zmiany.
   Długie wiadomości Telegram są dzielone na części.
 - Dodano brakującą wcześniej trasę `/voice/po_polaczeniu` oraz `/health`.
 
+## Kierowanie zgłoszeń według list obsługi
+
+- Potwierdzony adres znajdujący się w którejkolwiek z czterech list jest obsługiwany,
+  również gdy ten sam budynek wpisano przy kilku firmach. Zgłoszenie trafia do tematu
+  awarii/pracowników (`TELEGRAM_THREAD_WORKERS`) i do logów (`TELEGRAM_THREAD_ALL`).
+- Przy SMS-ie kilka wpisów tej samej nieruchomości nie oznacza kilku różnych adresów.
+  Jednoznaczny, dosłowny adres jest przyjmowany niezależnie od liczby przypisań firmy.
+  Dokładny zapis z listy ma pierwszeństwo przed innymi, tylko podobnymi nazwami ulic.
+- Kompletne adresy poza listami zachowują status NIE. Dane niepełne, niepotwierdzone
+  lub pasujące do różnych nieruchomości zachowują status NIEUSTALONE.
+- Nie zmieniono żadnego wpisu w plikach `adresy/`, czasu dojazdu ani konfiguracji tematów.
+
 ## Testy lokalne
 
 Wymagany Node.js 22 lub nowszy; użyto Node.js 24.14.0.
 
 ```powershell
-cd C:\Users\wikoo\Documents\Dawkoz\pogotowie-review
 npm ci --ignore-scripts
 npm test
 ```
@@ -59,7 +73,9 @@ kilka dopasowań i konflikt firm; niepotwierdzone adresy; rozłączenia przed i 
 przetwarzania AI; odmowa/nieprawidłowy wynik AI; wielokrotne webhooki potwierdzenia;
 SMS, przekierowania i błąd SMSAPI; długi Telegram; healthcheck.
 
-Wynik uruchomienia: **38 testów, 38 zaliczonych, 0 błędów, 0 pominiętych**.
+Wynik po poprawce kierowania adresów: **48 testów, 48 zaliczonych, 0 błędów,
+0 pominiętych**. Obejmuje telefon i SMS dla adresu z kilku list, skrócone/pełne
+nazwy ulic oraz pierwszeństwo dokładnego adresu nad podobną ulicą.
 Sprawdzono również składnię modułów (`node --check`) i `git diff --check`.
 Parser wczytał 952 adresy z aktualnego `main`; pominięto wyłącznie nagłówek „ŚDSM”.
 

@@ -63,6 +63,17 @@ function assertLanguage(xml, language) {
   assert.ok(tags.length);
   for (const tag of tags) if (tag.startsWith('<Say') || tag.includes('input="speech"')) assert.ok(tag.includes(`language="${language}"`), tag);
 }
+function assertRouting(f, served, workerCount, companies = []) {
+  const logs = f.telegram().filter(call => call.body.message_thread_id === 10);
+  const workers = f.telegram().filter(call => call.body.message_thread_id === 20);
+  assert.equal(logs.length, 1, 'each finalized report must reach the logs topic');
+  assert.equal(workers.length, workerCount, 'workers are selected by service coverage, not company row count');
+  for (const call of [...logs, ...workers]) {
+    assert.match(call.body.text, new RegExp(`Obsługiwany: ${served}(?:\\n|$)`));
+    for (const company of companies) assert.ok(call.body.text.includes(company), `missing company information: ${company}`);
+  }
+  return logs[0].body.text;
+}
 
 test('language menu uses DTMF, exactly the requested two languages and empty-result callback', async t => {
   const f = await fixture(t), xml = await f.post('/voice');
@@ -182,11 +193,11 @@ test('speech silence repeats the same question without erasing city or changing 
   const xml = await f.post('/voice/krok3'); assert.match(xml, /street, building number/); assertLanguage(xml, 'en-US');
   assert.equal(f.app.locals.sessions.get('CA-test').city, 'Chorzów');
 });
-test('same physical address in different companies stays uncertain even after confirmation', async t => {
-  const f = await fixture(t, { addresses: ['A', 'B'].map(company => ({ city: 'Chorzów', street: 'Stabika', number: '9', company })) });
+test('confirmed known phone address is served even when two companies list it', async t => {
+  const companies = ['ADM 1 WSPOLNOTY', 'PRYWATNY BUDENEK'];
+  const f = await fixture(t, { addresses: companies.map(company => ({ city: 'Chorzów', street: 'Stabika', number: '9', company })) });
   await collect(f); await f.post('/voice/potwierdz', { Digits: '1' }); await f.app.locals.waitForIdle();
-  assert.equal(f.telegram().length, 1); assert.match(f.telegram()[0].body.text, /sprzeczne przypisanie firm/);
-  assert.match(f.telegram()[0].body.text, /Firma: NIEZNANA/);
+  assertRouting(f, 'TAK', 1, companies);
 });
 test('unknown address remains unserved and notifications preserve the provided description', async t => {
   const f = await fixture(t); await collect(f, { language: '1', street: 'Nieznana 9999', problem: 'Brak prądu.' });
@@ -275,13 +286,103 @@ test('partial report is retained when caller hangs up during collection', async 
   await f.post('/voice/status', { CallStatus: 'completed' }); await f.app.locals.waitForIdle();
   assert.equal(f.telegram().length, 1); assert.match(f.telegram()[0].body.text, /niepełny adres/);
 });
-test('short/full street aliases in different companies never bypass ownership conflict', async t => {
+test('confirmed short/full street aliases in different companies are served', async t => {
   const f = await fixture(t, { addresses: [
-    { city: 'Chorzów', street: 'Stabika', number: '9', company: 'A' },
-    { city: 'Chorzów', street: 'Księdza Antoniego Stabika', number: '9', company: 'B' },
+    { city: 'Chorzów', street: 'Stabika', number: '9', company: 'ADM 1 WSPOLNOTY' },
+    { city: 'Chorzów', street: 'Księdza Antoniego Stabika', number: '9', company: 'PRYWATNY BUDENEK' },
   ] });
   await collect(f); await f.post('/voice/potwierdz', { Digits: '1' }); await f.app.locals.waitForIdle();
-  assert.equal(f.telegram().length, 1); assert.match(f.telegram()[0].body.text, /Firma: NIEZNANA/);
+  assertRouting(f, 'TAK', 1, ['ADM 1 WSPOLNOTY', 'PRYWATNY BUDENEK']);
+});
+
+test('literal SMS for one known address in multiple company lists reaches workers', async t => {
+  const companies = ['ADM 1 WSPOLNOTY', 'PRYWATNY BUDENEK'];
+  const f = await fixture(t, {
+    addresses: companies.map(company => ({ city: 'Chorzów', street: 'Stabika', number: '9', company })),
+    data: { city: 'Chorzów', street: 'Stabika', number: '9', flat: '13', problem: 'Brak prądu.' },
+  });
+  await f.post('/sms', { Body: 'Chorzów Stabika 9/13, brak prądu.' }); await f.app.locals.waitForIdle();
+  assertRouting(f, 'TAK', 1, companies);
+});
+
+test('literal SMS with short/full aliases across company lists is one served address', async t => {
+  const f = await fixture(t, {
+    addresses: [
+      { city: 'Chorzów', street: 'Stabika', number: '9', company: 'ADM 1 WSPOLNOTY' },
+      { city: 'Chorzów', street: 'Księdza Antoniego Stabika', number: '9', company: 'PRYWATNY BUDENEK' },
+    ],
+    data: { city: 'Chorzów', street: 'Stabika', number: '9', flat: '', problem: 'Brak prądu.' },
+  });
+  await f.post('/sms', { Body: 'Chorzów Stabika 9, brak prądu.' }); await f.app.locals.waitForIdle();
+  assertRouting(f, 'TAK', 1, ['ADM 1 WSPOLNOTY', 'PRYWATNY BUDENEK']);
+});
+
+test('a complete literal SMS outside every address list remains NIE and is only logged', async t => {
+  const f = await fixture(t, { data: { city: 'Chorzów', street: 'Nieznana', number: '9999', flat: '', problem: 'Brak prądu.' } });
+  await f.post('/sms', { Body: 'Chorzów Nieznana 9999, brak prądu.' }); await f.app.locals.waitForIdle();
+  assertRouting(f, 'NIE', 0);
+});
+
+test('SMS with two physically different street candidates remains NIEUSTALONE', async t => {
+  const f = await fixture(t, {
+    addresses: [
+      { city: 'Chorzów', street: 'Stabika', number: '9', company: 'ADM' },
+      { city: 'Chorzów', street: 'Slabika', number: '9', company: 'PRYWATNY' },
+    ],
+    data: { city: 'Chorzów', street: 'Sabika', number: '9', flat: '', problem: 'Brak prądu.' },
+  });
+  await f.post('/sms', { Body: 'Chorzów Sabika 9, brak prądu.' }); await f.app.locals.waitForIdle();
+  assertRouting(f, 'NIEUSTALONE', 0);
+});
+
+for (const streets of [['1 Maja'], ['1 Maja', '3 Maja']]) test(`numeric street-name ambiguity is not hidden by company grouping: ${streets.join(' / ')}`, async t => {
+  const f = await fixture(t, {
+    addresses: streets.map((street, index) => ({ city: 'Chorzów', street, number: '5', company: `FIRMA-${index}` })),
+    data: { city: 'Chorzów', street: 'Maja', number: '5', flat: '', problem: 'Brak prądu.' },
+  });
+  await f.post('/sms', { Body: 'Chorzów Maja 5, brak prądu.' }); await f.app.locals.waitForIdle();
+  assertRouting(f, 'NIEUSTALONE', 0);
+});
+
+test('an exact literal SMS address wins over an unrelated fuzzy street neighbor', async t => {
+  const f = await fixture(t, {
+    addresses: [
+      { city: 'Chorzów', street: 'Polna', number: '1', company: 'FIRMA-POLNA' },
+      { city: 'Chorzów', street: 'Wolna', number: '1', company: 'FIRMA-WOLNA' },
+    ],
+    data: { city: 'Chorzów', street: 'Polna', number: '1', flat: '', problem: 'Brak prądu.' },
+  });
+  await f.post('/sms', { Body: 'Chorzów Polna 1, brak prądu.' }); await f.app.locals.waitForIdle();
+  const text = assertRouting(f, 'TAK', 1, ['FIRMA-POLNA']);
+  assert.doesNotMatch(text, /FIRMA-WOLNA/);
+});
+
+test('an exact stored SMS street wins over a different numbered street', async t => {
+  const f = await fixture(t, {
+    addresses: [
+      { city: 'Chorzów', street: 'Maja', number: '5', company: 'FIRMA-MAJA' },
+      { city: 'Chorzów', street: '1 Maja', number: '5', company: 'FIRMA-1-MAJA' },
+    ],
+    data: { city: 'Chorzów', street: 'Maja', number: '5', flat: '', problem: 'Brak prądu.' },
+  });
+  await f.post('/sms', { Body: 'Chorzów Maja 5, brak prądu.' }); await f.app.locals.waitForIdle();
+  const text = assertRouting(f, 'TAK', 1, ['FIRMA-MAJA']);
+  assert.doesNotMatch(text, /FIRMA-1-MAJA/);
+});
+
+test('a short surname cannot merge two different full names into one served SMS address', async t => {
+  const f = await fixture(t, {
+    addresses: ['Mickiewicza', 'Adama Mickiewicza', 'Józefa Mickiewicza'].map((street, index) => ({ city: 'Chorzów', street, number: '9', company: `FIRMA-${index}` })),
+    data: { city: 'Chorzów', street: 'Mickiewicza', number: '9', flat: '', problem: 'Brak prądu.' },
+  });
+  await f.post('/sms', { Body: 'Chorzów Mickiewicza 9, brak prądu.' }); await f.app.locals.waitForIdle();
+  assertRouting(f, 'NIEUSTALONE', 0);
+});
+
+test('hangup before confirming a multiply listed known address still stays NIEUSTALONE', async t => {
+  const f = await fixture(t, { addresses: ['ADM', 'PRYWATNY'].map(company => ({ city: 'Chorzów', street: 'Stabika', number: '9', company })) });
+  await collect(f); await f.post('/voice/status', { CallStatus: 'completed' }); await f.app.locals.waitForIdle();
+  assertRouting(f, 'NIEUSTALONE', 0);
 });
 test('AI-corrected SMS street cannot assign company without confirmation', async t => {
   const f = await fixture(t, { data: { city: 'Chorzów', street: 'Stabika', number: '9', flat: '13', problem: 'Brak prądu.' } });
