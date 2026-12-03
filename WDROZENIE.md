@@ -61,6 +61,9 @@ Poprawka rozpoznawania adresów SM Barbara:
 - Przecinek pomiędzy numerem budynku i mieszkaniem nie zmienia mieszkania w numer
   budynku: „Stabika 9, mieszkanie 13” oraz „11 Listopada 47, mieszkanie 5” są rozdzielane
   poprawnie także w deterministycznym odczycie rozpoznanej mowy.
+- Obsługiwane są też formy „mieszkania”, „mieszkaniu”, „mieszkaniem”, „lokalu”
+  i dopisek „numer”/„nr”. Przykład „Kalidego 87, mieszkania 18.” oznacza budynek 87
+  i mieszkanie 18; trafia do SM Barbara jako obsługiwany adres.
 - Zachowano wszystkie 952 wpisy na listach, w tym 155 wpisów SM Barbara, oraz zmianę
   kierowania poprawnych adresów z kilku list do pracowników.
 
@@ -83,11 +86,14 @@ kilka dopasowań i konflikt firm; niepotwierdzone adresy; rozłączenia przed i 
 przetwarzania AI; odmowa/nieprawidłowy wynik AI; wielokrotne webhooki potwierdzenia;
 SMS, przekierowania i błąd SMSAPI; długi Telegram; healthcheck.
 
-Wynik po poprawce kierowania i rozpoznawania adresów: **61 testów, 61 zaliczonych,
+Wynik po poprawce kierowania i rozpoznawania adresów: **64 testy, 64 zaliczone,
 0 błędów, 0 pominiętych**. Obejmuje telefon i SMS dla adresu z kilku list,
 skrócone/pełne nazwy ulic, pierwszeństwo dokładnego adresu nad podobną ulicą,
 155 wpisów SM Barbara w pełnych rozmowach, 47 problematycznych odmian z 13 ulic
 oraz przecinki i słowne numery budynku przy podawaniu mieszkania.
+Dokładny przypadek „Chorzów., Kalidego 87, mieszkania 18.” ma osobny test pełnej
+rozmowy, również z błędną propozycją AI: wynik to SM BARBARA, budynek 87,
+mieszkanie 18, Obsługiwany TAK, zgłoszenie dla pracowników i logów.
 Sprawdzono również składnię modułów (`node --check`) i `git diff --check`.
 Parser wczytał 952 adresy z aktualnego `main`; pominięto wyłącznie nagłówek „ŚDSM”.
 

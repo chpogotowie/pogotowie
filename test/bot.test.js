@@ -496,3 +496,46 @@ test('47 Barbara addresses from 13 streets accept their verified Polish inflecti
     assert.ok(sent.every(call => /Obsługiwany: TAK(?:\n|$)/.test(call.body.text) && /Firma: SM BARBARA(?:\n|$)/.test(call.body.text)), address.raw);
   }
 });
+
+test('real Kalidego 87 mieszkania 18 phone report reaches Barbara workers despite malformed AI address fields', async t => {
+  const f = await fixture(t, { data: {
+    city: 'Chorzów', street: 'Kalidego 87, mieszkania', number: '18', flat: '', problem: 'Zapowietrzony grzejnik.',
+  } });
+  const confirmation = await collect(f, { language: '1', city: 'Chorzów.',
+    street: 'Kalidego 87, mieszkania 18.', problem: 'Zapowietrzony grzejnik.' });
+  const parsed = f.app.locals.sessions.get('CA-test').parsed;
+  assert.deepEqual(parsed.data, {
+    city: 'Chorzów.', street: 'Kalidego', number: '87', flat: '18', problem: 'Zapowietrzony grzejnik.',
+  });
+  assert.match(confirmation, /Teodora Kalidego/);
+  assert.match(confirmation, /numer 87, mieszkanie 18/);
+  await f.post('/voice/potwierdz', { Digits: '1' }); await f.app.locals.waitForIdle();
+  const text = assertRouting(f, 'TAK', 1, ['SM BARBARA']);
+  assert.match(text, /Adres: Chorzów, ul\. Teodora Kalidego 87\/18(?:\n|$)/);
+  assert.match(text, /Awaria: Zapowietrzony grzejnik\.(?:\n|$)/);
+  assert.match(text, /Oryginalne miasto: Chorzów\./);
+  assert.match(text, /Oryginalna ulica i numery: Kalidego 87, mieszkania 18\./);
+  assert.match(text, /Telefon: \+48000000009(?:\n|$)/);
+});
+
+test('correct Kalidego AI extraction remains intact for the exact plural-apartment transcript', async () => {
+  const http = fakeHttp({ data: { city: 'Chorzów', street: 'Kalidego', number: '87', flat: '18', problem: 'Zapowietrzony grzejnik.' } });
+  const parsed = await extractData(http, env, { source: 'phone', language: 'pl', city: 'Chorzów.',
+    street: 'Kalidego 87, mieszkania 18.', problem: 'Zapowietrzony grzejnik.' });
+  assert.deepEqual(parsed, { city: 'Chorzów.', street: 'Kalidego', number: '87', flat: '18', problem: 'Zapowietrzony grzejnik.' });
+});
+
+test('apartment grammatical forms keep Kalidego building 87 separate from apartment 18', () => {
+  for (const transcript of [
+    'Kalidego 87, mieszkania 18.',
+    'Kalidego 87, mieszkaniu 18.',
+    'Kalidego 87, mieszkaniem 18.',
+    'Kalidego 87, mieszkania numer 18.',
+    'Kalidego 87, mieszkanie numer 18.',
+    'Kalidego 87, lokalu 18.',
+    'Kalidego 87, m. 18.',
+  ]) assert.deepEqual(splitStreet(transcript), { street: 'Kalidego', number: '87', flat: '18' }, transcript);
+  assert.deepEqual(splitStreet('11 Listopada 47, mieszkania 5.'), { street: '11 Listopada', number: '47', flat: '5' });
+  assert.deepEqual(splitStreet('Główna 5A, lokalu 18.'), { street: 'Główna', number: '5a', flat: '18' });
+  assert.deepEqual(splitStreet('Kalidego 87.'), { street: 'Kalidego', number: '87', flat: '' });
+});

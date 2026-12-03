@@ -15,12 +15,12 @@ const tokens = value => normalize(cleanStreet(value)).split(' ').filter(t => t &
 
 // Only the final number is the building: 11 in "11 Listopada 64/5" is street text.
 function splitStreet(value) {
-  const match = String(value || '').trim().match(/^(.*?)\s+(\d+[a-z]?)(?:\s*,?\s*(?:\/|przez|over|slash|m\.?|mieszkanie|lokal|apartment|apt\.?|flat|unit)\s*(\d+[a-z]?)|(?:\s+|\s*,\s*)(\d+[a-z]?))?\s*[.!]?$/iu);
+  const match = String(value || '').trim().match(/^(.*?)\s+(\d+[a-z]?)(?:\s*,?\s*(?:\/|przez|over|slash|m\.?|(?:(?:numer|nr\.?)\s+)?mieszkani(?:e|a|u|em)|lokal(?:u)?|apartment|apt\.?|flat|unit)\s*(?:(?:numer|nr\.?)\s*)?(\d+[a-z]?)|(?:\s+|\s*,\s*)(\d+[a-z]?))?\s*[.!]?$/iu);
   if (!match) return null;
   const street = cleanStreet(match[1]);
   // A spoken building number may need AI conversion. Do not mistake the last
   // apartment number for the building by swallowing its marker into the street.
-  if (/(?:^|\s)(?:m\.|mieszkanie|mieszkania|lokal|lokalu|apartment|apt\.?|flat|unit)(?:\s+numer)?\s*$/iu.test(street)) return null;
+  if (/(?:^|\s)(?:m\.|mieszkani(?:e|a|u|em)|lokal(?:u)?|apartment|apt\.?|flat|unit)(?:\s+(?:numer|nr\.?))?\s*$/iu.test(street)) return null;
   return { street, number: number(match[2]), flat: number(match[3] || match[4]) };
 }
 function parseLine(line, company) {
