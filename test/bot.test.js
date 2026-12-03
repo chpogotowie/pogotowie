@@ -21,7 +21,8 @@ function fakeHttp(options = {}) {
       if (options.aiGate) await options.aiGate;
       const input = JSON.parse(body.messages[1].content);
       const literal = splitStreet(input.street || '');
-      const data = options.data || { city: input.city || '', street: literal?.street || '', number: literal?.number || '',
+      const proposed = typeof options.data === 'function' ? options.data(input) : options.data;
+      const data = proposed || { city: input.city || '', street: literal?.street || '', number: literal?.number || '',
         flat: literal?.flat || '', problem: input.language === 'en' ? 'Woda cieknie z rury.' : input.problem || '' };
       return { data: { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(data) } }] } };
     }
@@ -402,4 +403,96 @@ test('inflected Polish streets and city prepositions remain matchable and requir
     { city: 'Chorzów', street: 'Gołębia', number: '9', company: 'TEST' },
   ]);
   assert.equal(hits.length, 1); assert.equal(hits[0].approximate, true);
+});
+
+const BARBARA_PHONE_CASES = [
+  { name: 'inflected city and feminine street', city: 'w Chorzowie', spoken: 'przy ulicy Katowickiej 130', street: 'Katowicka', number: '130', flat: '' },
+  { name: 'short inflected adjective', city: 'Chorzowie', spoken: 'Nowej 2', street: 'Nowa', number: '2', flat: '' },
+  { name: 'numbered street and comma apartment', city: 'Chorzów.', spoken: '11 Listopada 47, mieszkanie 5.', street: '11 Listopada', number: '47', flat: '5' },
+  { name: 'patron name and comma apartment', city: 'Chorzów', spoken: 'Stabika 9, mieszkanie 13.', street: 'Stabika', number: '9', flat: '13' },
+  { name: 'lettered building and comma apartment', city: 'w Chorzowie', spoken: 'Głównej 5A, mieszkanie 13.', street: 'Główna', number: '5a', flat: '13' },
+  { name: 'plain numbered street', city: 'Chorzów', spoken: '11 Listopada 64/5', street: '11 Listopada', number: '64', flat: '5' },
+  { name: 'spoken building with digit apartment', city: 'Chorzów', spoken: 'Stabika dziewięć mieszkanie 13.', street: 'Stabika', number: '9', flat: '13' },
+  { name: 'spoken building with short apartment label', city: 'Chorzów', spoken: 'Stabika dziewięć m. 13.', street: 'Stabika', number: '9', flat: '13' },
+  { name: 'an existing feminine ia inflection remains supported', city: 'w Chorzowie', spoken: 'przy ulicy Gołębiej 3', street: 'Gołębia', number: '3', flat: '' },
+];
+
+for (const item of BARBARA_PHONE_CASES) test(`Barbara phone regression: ${item.name}`, async t => {
+  const f = await fixture(t, { data: { city: 'Chorzów', street: item.street, number: item.number, flat: item.flat, problem: 'Brak prądu.' } });
+  const xml = await collect(f, { language: '1', city: item.city, street: item.spoken, problem: 'Brak prądu.' });
+  const parsed = f.app.locals.sessions.get('CA-test').parsed;
+  assert.equal(parsed.data.number, item.number);
+  assert.equal(parsed.data.flat, item.flat);
+  assert.ok(parsed.candidates.some(candidate => candidate.company === 'SM BARBARA'));
+  assert.match(xml, /Potwierdzić|potwierdzić/);
+  await f.post('/voice/potwierdz', { Digits: '1' }); await f.app.locals.waitForIdle();
+  const text = assertRouting(f, 'TAK', 1, ['SM BARBARA']);
+  assert.ok(text.includes(`${item.street} ${item.number}${item.flat ? `/${item.flat}` : ''}`)
+    || item.street === 'Stabika' && text.includes(`Stabika ${item.number}/${item.flat}`));
+});
+
+test('comma apartment parsing preserves numbered streets, building letters and explicit separators', () => {
+  for (const [spoken, street, building, flat] of [
+    ['Stabika 9, mieszkanie 13.', 'Stabika', '9', '13'],
+    ['Stabika 9, 13', 'Stabika', '9', '13'],
+    ['11 Listopada 47, mieszkanie 5.', '11 Listopada', '47', '5'],
+    ['Testowa 4A, mieszkanie 19', 'Testowa', '4a', '19'],
+    ['Testowa 4a/19', 'Testowa', '4a', '19'],
+    ['Testowa 139a przez 13', 'Testowa', '139a', '13'],
+  ]) assert.deepEqual(splitStreet(spoken), { street, number: building, flat });
+  assert.equal(splitStreet('Testowa 139a13'), null);
+  assert.equal(splitStreet('Stabika dziewięć mieszkanie 13.'), null);
+  assert.equal(splitStreet('Stabika dziewięć m. 13.'), null);
+});
+
+test('a correct AI extraction is not overwritten with a comma apartment as the building number', async () => {
+  const http = fakeHttp({ data: { city: 'Chorzów', street: '11 Listopada', number: '47', flat: '5', problem: 'Wyciek wody.' } });
+  const parsed = await extractData(http, env, { source: 'phone', language: 'pl', city: 'Chorzów',
+    street: '11 Listopada 47, mieszkanie 5.', problem: 'Wyciek wody.' });
+  assert.deepEqual(parsed, { city: 'Chorzów', street: '11 Listopada', number: '47', flat: '5', problem: 'Wyciek wody.' });
+});
+
+test('all 155 stored Barbara rows remain serviceable through complete phone confirmation', async t => {
+  const barbara = addresses.filter(address => address.company === 'SM BARBARA');
+  assert.equal(barbara.length, 155);
+  const expectedBySpeech = new Map(barbara.map(address => [`${address.street} ${address.number}`, address]));
+  const f = await fixture(t, { data: input => {
+    const expected = expectedBySpeech.get(input.street);
+    assert.ok(expected, `unexpected test input: ${input.street}`);
+    return { city: expected.city, street: expected.street, number: expected.number, flat: '', problem: 'Brak prądu.' };
+  } });
+  for (let index = 0; index < barbara.length; index++) {
+    const address = barbara[index], before = f.telegram().length, sid = `CA-barbara-literal-${index}`;
+    await collect(f, { sid, language: '1', city: address.city, street: `${address.street} ${address.number}`, problem: 'Brak prądu.' });
+    await f.post('/voice/potwierdz', { Digits: '1' }, sid); await f.app.locals.waitForIdle();
+    const sent = f.telegram().slice(before);
+    assert.equal(sent.filter(call => call.body.message_thread_id === 20).length, 1, address.raw);
+    assert.equal(sent.filter(call => call.body.message_thread_id === 10).length, 1, address.raw);
+    assert.ok(sent.every(call => /Obsługiwany: TAK(?:\n|$)/.test(call.body.text) && /Firma: SM BARBARA(?:\n|$)/.test(call.body.text)), address.raw);
+  }
+});
+
+test('47 Barbara addresses from 13 streets accept their verified Polish inflections after phone confirmation', async t => {
+  const inflections = new Map([
+    ['Antoniowska', 'Antoniowskiej'], ['Beskidzka', 'Beskidzkiej'], ['Cieszyńska', 'Cieszyńskiej'],
+    ['Floriańska', 'Floriańskiej'], ['Katowicka', 'Katowickiej'], ['Krótka', 'Krótkiej'],
+    ['Lipińska', 'Lipińskiej'], ['Nowa', 'Nowej'], ['Poleska', 'Poleskiej'],
+    ['Pudlerska', 'Pudlerskiej'], ['Rozbarska', 'Rozbarskiej'], ['Sztygarska', 'Sztygarskiej'], ['Wiejska', 'Wiejskiej'],
+  ]);
+  const affected = addresses.filter(address => address.company === 'SM BARBARA' && inflections.has(address.street));
+  assert.equal(affected.length, 47);
+  const expectedBySpeech = new Map(affected.map(address => [`przy ulicy ${inflections.get(address.street)} ${address.number}`, address]));
+  const f = await fixture(t, { data: input => {
+    const expected = expectedBySpeech.get(input.street);
+    assert.ok(expected, `unexpected test input: ${input.street}`);
+    return { city: expected.city, street: expected.street, number: expected.number, flat: '', problem: 'Brak prądu.' };
+  } });
+  for (let index = 0; index < affected.length; index++) {
+    const address = affected[index], before = f.telegram().length, sid = `CA-barbara-inflected-${index}`;
+    await collect(f, { sid, language: '1', city: 'w Chorzowie', street: `przy ulicy ${inflections.get(address.street)} ${address.number}`, problem: 'Brak prądu.' });
+    await f.post('/voice/potwierdz', { Digits: '1' }, sid); await f.app.locals.waitForIdle();
+    const sent = f.telegram().slice(before);
+    assert.equal(sent.filter(call => call.body.message_thread_id === 20).length, 1, address.raw);
+    assert.ok(sent.every(call => /Obsługiwany: TAK(?:\n|$)/.test(call.body.text) && /Firma: SM BARBARA(?:\n|$)/.test(call.body.text)), address.raw);
+  }
 });

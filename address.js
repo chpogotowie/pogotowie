@@ -15,9 +15,13 @@ const tokens = value => normalize(cleanStreet(value)).split(' ').filter(t => t &
 
 // Only the final number is the building: 11 in "11 Listopada 64/5" is street text.
 function splitStreet(value) {
-  const match = String(value || '').trim().match(/^(.*?)\s+(\d+[a-z]?)(?:\s*(?:\/|przez|over|slash|m\.?|mieszkanie|lokal|apartment|apt\.?|flat|unit)\s*(\d+[a-z]?)|\s+(\d+[a-z]?))?\s*[.!]?$/iu);
+  const match = String(value || '').trim().match(/^(.*?)\s+(\d+[a-z]?)(?:\s*,?\s*(?:\/|przez|over|slash|m\.?|mieszkanie|lokal|apartment|apt\.?|flat|unit)\s*(\d+[a-z]?)|(?:\s+|\s*,\s*)(\d+[a-z]?))?\s*[.!]?$/iu);
   if (!match) return null;
-  return { street: cleanStreet(match[1]), number: number(match[2]), flat: number(match[3] || match[4]) };
+  const street = cleanStreet(match[1]);
+  // A spoken building number may need AI conversion. Do not mistake the last
+  // apartment number for the building by swallowing its marker into the street.
+  if (/(?:^|\s)(?:m\.|mieszkanie|mieszkania|lokal|lokalu|apartment|apt\.?|flat|unit)(?:\s+numer)?\s*$/iu.test(street)) return null;
+  return { street, number: number(match[2]), flat: number(match[3] || match[4]) };
 }
 function parseLine(line, company) {
   const raw = line.trim();
@@ -46,8 +50,10 @@ function tokenMatches(a, b, fuzzy) {
   if (a === b) return true;
   if (!fuzzy || /\d/.test(a + b) || Math.min(a.length, b.length) < 4) return false;
   const stem = word => {
-    const ending = ['iego', 'iemu', 'ymi', 'imi', 'ego', 'emu', 'ach', 'ami', 'om', 'ym', 'im', 'ej', 'ie', 'a', 'e', 'i', 'y', 'u', 'o']
-      .find(suffix => word.endsWith(suffix) && word.length - suffix.length >= 4);
+    // Longest endings first: Katowickiej/Katowicka share "katowick";
+    // short Polish adjectives such as Nowej/Nowa need a three-letter root.
+    const ending = ['iego', 'iemu', 'iej', 'ymi', 'imi', 'ego', 'emu', 'ach', 'ami', 'om', 'ym', 'im', 'ej', 'ie', 'ia', 'a', 'e', 'i', 'y', 'u', 'o']
+      .find(suffix => word.endsWith(suffix) && word.length - suffix.length >= 3);
     return ending ? word.slice(0, -ending.length) : word;
   };
   if (stem(a) === stem(b)) return true;

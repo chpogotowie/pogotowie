@@ -54,6 +54,16 @@ i potwierdzania adresów. Nie zmienia plików `adresy/` ani przypisań firm.
 
 ## Testy lokalne
 
+Poprawka rozpoznawania adresów SM Barbara:
+
+- Odmiana nazw ulic jest rozpoznawana również dla form takich jak „Katowickiej”,
+  „Krótkiej”, „Lipińskiej” i „Nowej”. Potwierdzenie adresu przez rozmówcę pozostaje.
+- Przecinek pomiędzy numerem budynku i mieszkaniem nie zmienia mieszkania w numer
+  budynku: „Stabika 9, mieszkanie 13” oraz „11 Listopada 47, mieszkanie 5” są rozdzielane
+  poprawnie także w deterministycznym odczycie rozpoznanej mowy.
+- Zachowano wszystkie 952 wpisy na listach, w tym 155 wpisów SM Barbara, oraz zmianę
+  kierowania poprawnych adresów z kilku list do pracowników.
+
 Wymagany Node.js 22 lub nowszy; użyto Node.js 24.14.0.
 
 ```powershell
@@ -73,9 +83,11 @@ kilka dopasowań i konflikt firm; niepotwierdzone adresy; rozłączenia przed i 
 przetwarzania AI; odmowa/nieprawidłowy wynik AI; wielokrotne webhooki potwierdzenia;
 SMS, przekierowania i błąd SMSAPI; długi Telegram; healthcheck.
 
-Wynik po poprawce kierowania adresów: **48 testów, 48 zaliczonych, 0 błędów,
-0 pominiętych**. Obejmuje telefon i SMS dla adresu z kilku list, skrócone/pełne
-nazwy ulic oraz pierwszeństwo dokładnego adresu nad podobną ulicą.
+Wynik po poprawce kierowania i rozpoznawania adresów: **61 testów, 61 zaliczonych,
+0 błędów, 0 pominiętych**. Obejmuje telefon i SMS dla adresu z kilku list,
+skrócone/pełne nazwy ulic, pierwszeństwo dokładnego adresu nad podobną ulicą,
+155 wpisów SM Barbara w pełnych rozmowach, 47 problematycznych odmian z 13 ulic
+oraz przecinki i słowne numery budynku przy podawaniu mieszkania.
 Sprawdzono również składnię modułów (`node --check`) i `git diff --check`.
 Parser wczytał 952 adresy z aktualnego `main`; pominięto wyłącznie nagłówek „ŚDSM”.
 
