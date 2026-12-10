@@ -3,15 +3,20 @@ require('dotenv').config();
 const express = require('express');
 const { VoiceResponse } = require('twilio').twiml;
 const axios = require('axios');
-const { loadAddresses, findCandidates, formatAddress, normalize, sameAddress } = require('./address');
+const { loadAddresses, findCandidates, formatAddress, normalize, sameAddress, splitStreet } = require('./address');
 const { extractData, fallbackData } = require('./ai');
+const { parseSpokenNumber } = require('./spoken-number');
 
 const LANG = { pl: { language: 'pl-PL', voice: 'Polly.Ewa' }, en: { language: 'en-US', voice: 'Polly.Joanna' } };
 const TEXT = {
   menu: ['Pogotowie awaryjne. Aby zgłosić awarię, naciśnij 1. Jeżeli jesteś ze służb bezpieczeństwa publicznego, naciśnij 2.', 'Emergency maintenance. To report a fault, press 1. If you are calling from public safety services, press 2.'],
   invalid: ['Nieprawidłowy wybór lub brak odpowiedzi. Spróbuj ponownie.', 'Invalid selection or no response. Please try again.'],
   city: ['Proszę podać miasto.', 'Please say the city.'],
-  street: ['Proszę podać ulicę wraz z numerem budynku i mieszkania.', 'Please say the street, building number and apartment number.'],
+  street: ['Proszę podać samą nazwę ulicy, bez numeru budynku.', 'Please say only the street name, without the building number.'],
+  legacyStreet: ['Proszę podać ulicę wraz z numerem budynku i mieszkania.', 'Please say the street, building number and apartment number.'],
+  number: ['Proszę podać numer budynku.', 'Please say the building number.'],
+  flat: ['Proszę podać numer mieszkania. Jeśli nie ma numeru mieszkania, proszę powiedzieć „Brak”.', 'Please say the apartment number. If there is no apartment number, please say "none".'],
+  invalidNumber: ['Nie rozpoznałam numeru. Proszę podać sam numer, z literą, jeśli występuje.', 'I could not recognize the number. Please say only the number, including its letter if present.'],
   problem: ['Proszę opisać awarię.', 'Please describe the fault.'],
   unheard: ['Nie usłyszałem odpowiedzi. Spróbuj ponownie.', 'I did not hear an answer. Please try again.'],
   wait: ['Dziękujemy. Chwilę proszę, sprawdzam zgłoszenie.', 'Thank you. Please wait while I check your report.'],
@@ -50,6 +55,12 @@ function uniqueLiteralCandidate(parsed) {
   // do not make an explicitly provided, known address uncertain.
   if (!candidates.every((candidate, index) => candidates.slice(index + 1).every(other => samePhysicalAddress(candidate, other)))) return null;
   return candidates[0];
+}
+
+function phoneInput(s) {
+  return { source: 'phone', language: s.language || 'pl', city: s.city || '', street: s.street || '',
+    ...(s.addressFormat === 'separate' ? { addressFormat: 'separate', number: s.number || '', flat: s.flat || '' } : {}),
+    problem: s.problem || '' };
 }
 
 function createApp({ env = process.env, http = axios, addresses = loadAddresses(), logger = console } = {}) {
@@ -108,7 +119,9 @@ function createApp({ env = process.env, http = axios, addresses = loadAddresses(
       + (companies.length > 1 ? `\nInformacja: ten sam adres występuje w kilku listach firm: ${companies.join(', ')}` : '')
       + (uncertain ? `\nNiepewność: ${[...p.issues, ...(!p.confirmed ? ['adres niepotwierdzony'] : [])].join('; ')}` : '')
       + (source === 'SMS' ? `\nOryginalny SMS: ${p.original.text}`
-        : `\nOryginalne miasto: ${p.original.city}\nOryginalna ulica i numery: ${p.original.street}\nOryginalny opis awarii: ${p.original.problem}`);
+        : p.original.addressFormat === 'separate'
+          ? `\nOryginalne miasto: ${p.original.city}\nOryginalna ulica: ${p.original.street}\nOryginalny numer budynku: ${p.original.number}\nOryginalny numer mieszkania: ${p.original.flat}\nOryginalny opis awarii: ${p.original.problem}`
+          : `\nOryginalne miasto: ${p.original.city}\nOryginalna ulica i numery: ${p.original.street}\nOryginalny opis awarii: ${p.original.problem}`);
     return { text, firma, served, adres };
   }
   async function notify(s, source = 'tel') {
@@ -137,7 +150,8 @@ function createApp({ env = process.env, http = axios, addresses = loadAddresses(
   function serviceMenu(xml, s) { say(gather(xml, '/voice/menu'), s, tr(s, 'menu')); }
   function question(xml, s, key, action) {
     const hints = key === 'city' ? [...new Set(addresses.map(a => a.city))]
-      : key === 'street' ? [...new Set(addresses.filter(a => normalize(a.city) === normalize(s.city)).map(a => a.street))] : [];
+      : ['street', 'legacyStreet'].includes(key) ? [...new Set(addresses.filter(a => normalize(a.city) === normalize(s.city)).map(a => a.street))]
+        : key === 'flat' ? ['Brak', 'none'] : [];
     say(gather(xml, action, { input: 'speech', language: LANG[s.language || 'pl'].language, speechTimeout: 2, timeout: 10,
       ...(hints.length ? { hints: hints.filter(h => h.length <= 100).slice(0, 500).join(',') } : {}) }), s, tr(s, key));
   }
@@ -154,8 +168,19 @@ function createApp({ env = process.env, http = axios, addresses = loadAddresses(
     say(gather(xml, '/voice/potwierdz'), s, prompt);
   }
   function prepare(data, original, issues = []) {
+    let candidates = findCandidates(data, addresses);
+    if (!candidates.length && original.addressFormat === 'separate') {
+      // Some callers repeat the building while answering the street question.
+      // Offer a known address only when the independently supplied numbers agree.
+      // Exact full street names (including streets ending in digits) win above.
+      const combined = splitStreet(original.street);
+      if (combined && combined.number === data.number && (!combined.flat || combined.flat === data.flat)) {
+        candidates = findCandidates({ ...data, street: combined.street }, addresses)
+          .map(candidate => ({ ...candidate, approximate: true }));
+      }
+    }
     return { data, original, issues: [...issues, ...(['city', 'street', 'number'].some(k => !data[k]) ? ['niepełny adres'] : []), ...(!data.problem ? ['brak opisu awarii'] : [])],
-      candidates: findCandidates(data, addresses), candidateIndex: 0, confirmed: false };
+      candidates, candidateIndex: 0, confirmed: false };
   }
   function finish(xml, s) {
     const r = report(s, 'tel');
@@ -197,24 +222,43 @@ function createApp({ env = process.env, http = axios, addresses = loadAddresses(
     reply(res, xml);
   });
   app.post('/voice/awaria', (req, res) => {
-    const s = session(req), xml = new VoiceResponse(); question(xml, s, 'city', '/voice/krok2'); reply(res, xml);
+    const s = session(req), xml = new VoiceResponse();
+    s.addressFormat = 'separate';
+    question(xml, s, 'city', '/voice/krok2'); reply(res, xml);
   });
   // Empty speech repeats the same question without overwriting previous fields.
   for (const [route, field, current, next, action] of [
-    ['/voice/krok2', 'city', 'city', 'street', '/voice/krok3'],
-    ['/voice/krok3', 'street', 'street', 'problem', '/voice/krok4'],
+    ['/voice/krok2', 'city', 'city', 'street', '/voice/ulica'],
+    ['/voice/ulica', 'street', 'street', 'number', '/voice/numer-budynku'],
+    ['/voice/numer-budynku', 'number', 'number', 'flat', '/voice/numer-mieszkania'],
+    ['/voice/numer-mieszkania', 'flat', 'flat', 'problem', '/voice/krok4'],
+    // Keep callbacks already issued to calls before deployment functional.
+    ['/voice/krok3', 'street', 'legacyStreet', 'problem', '/voice/krok4'],
     ['/voice/krok4', 'problem', 'problem', null, null],
   ]) app.post(route, (req, res) => {
     const s = session(req), xml = new VoiceResponse(), value = (req.body.SpeechResult || '').trim();
     if (!value) { say(xml, s, tr(s, 'unheard')); question(xml, s, current, route); }
-    else { s[field] = value; if (next) question(xml, s, next, action); else { say(xml, s, tr(s, 'wait')); redirect(xml, '/voice/przetworz'); } }
+    else {
+      if (field === 'number' || field === 'flat') {
+        const parsedNumber = parseSpokenNumber(value);
+        if (!parsedNumber || field === 'number' && parsedNumber.empty) {
+          say(xml, s, tr(s, 'invalidNumber')); question(xml, s, current, route);
+          return reply(res, xml);
+        }
+      }
+      if (route === '/voice/krok3') { delete s.addressFormat; delete s.number; delete s.flat; }
+      if (route === '/voice/ulica') s.addressFormat = 'separate';
+      s[field] = value;
+      if (next) question(xml, s, next, action);
+      else { say(xml, s, tr(s, 'wait')); redirect(xml, '/voice/przetworz'); }
+    }
     reply(res, xml);
   });
   app.post('/voice/przetworz', async (req, res) => {
     const s = session(req), xml = new VoiceResponse();
     if (s.notified) { xml.hangup(); return reply(res, xml); }
     if (!s.parsed) {
-      const original = { source: 'phone', language: s.language || 'pl', city: s.city || '', street: s.street || '', problem: s.problem || '' };
+      const original = phoneInput(s);
       // Share the in-flight request if Twilio retries while AI is processing.
       s.processing ||= (async () => {
         try { s.parsed = prepare(await extractData(http, env, original), original); }
@@ -242,6 +286,7 @@ function createApp({ env = process.env, http = axios, addresses = loadAddresses(
         s.addressRetries = (s.addressRetries || 0) + 1;
         // Retain rejected data until replacement input has been processed.
         s.previousParsed = p; delete s.parsed; delete s.processing;
+        for (const field of ['city', 'street', 'number', 'flat', 'problem']) delete s[field];
         say(xml, s, tr(s, 'retry')); redirect(xml, '/voice/awaria');
       } else { p.issues.push('nie udało się potwierdzić adresu po ponownym podaniu'); finish(xml, s); }
     } else if (req.body.Digits === '3' || (p.confirmationAttempts = (p.confirmationAttempts || 0) + 1) >= 2) finish(xml, s);
@@ -254,7 +299,7 @@ function createApp({ env = process.env, http = axios, addresses = loadAddresses(
       s.ended = true;
       if (!s.parsed && s.previousParsed && !s.processing) s.parsed = s.previousParsed;
       if (!s.parsed && !s.processing && (s.city || s.street || s.problem)) {
-        const original = { source: 'phone', language: s.language || 'pl', city: s.city || '', street: s.street || '', problem: s.problem || '' };
+        const original = phoneInput(s);
         s.parsed = prepare(fallbackData(original), original, ['rozmowa przerwana przed odczytem i potwierdzeniem danych']);
       }
       if (s.parsed && !s.notified) track(notify(s));

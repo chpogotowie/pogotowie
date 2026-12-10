@@ -1,9 +1,43 @@
 # Bot pogotowia: wdrożenie i weryfikacja
 
-Poprawka kierowania zgłoszeń powstała na bazie `main`, commit `bd5a11f`, w gałęzi
-`codex/route-listed-addresses-2026-12-01`. Zachowuje istniejącą obsługę języków
+Bieżąca poprawka powstała na bazie `main`, commit `eb800f3`, w gałęzi
+`codex/separate-address-questions-2026-12-10`. Zachowuje istniejącą obsługę języków
 i potwierdzania adresów. Nie zmienia plików `adresy/` ani przypisań firm.
 `Pacoca_fixed.sol` jest poza zakresem zmiany.
+
+## Osobne pytania o adres — 10 grudnia 2026
+
+Rozmowa pyta kolejno o miasto, nazwę ulicy, numer budynku i numer mieszkania.
+Przy mieszkaniu informuje: „Jeśli nie ma numeru mieszkania, proszę powiedzieć
+«Brak»”. Następnie zbiera opis awarii i odczytuje adres do potwierdzenia klawiszem.
+Wersja angielska zachowuje tę samą kolejność i przyjmuje odpowiedź „none”.
+Gdy rozmówca mimo pytania o samą ulicę powtórzy również numer budynku,
+bot może zaproponować znany adres do potwierdzenia tylko wtedy, gdy zgadza się
+on z numerem podanym w następnym pytaniu. Oryginalna wypowiedź pozostaje w logach.
+
+Numery podane cyframi lub słownie są odczytywane osobno, bez udziału AI.
+„4 b” staje się „4b”, „sześćdziesiąt trzy” staje się „63”. Cisza ponawia to samo
+pytanie. Nierozpoznany lub niejednoznaczny numer również wymaga ponownego podania;
+„Brak” jest dozwolone dla mieszkania. AI nie może zmienić numeru budynku,
+dopisać mieszkania ani przenieść liczby z nazwy „11 Listopada” do numeru budynku.
+Oryginalne odpowiedzi są zachowywane w oddzielnych polach logów.
+
+W Telegramie i SMS adres ma zapis `Ruda Śląska ul. Warsztatowa 4b / 10`.
+Gdy nie ma mieszkania: `Świętochłowice ul. Hajduki 12`, bez ukośnika i słowa „Brak”.
+Pozostawiono starą trasę odbioru wspólnej wypowiedzi o ulicy i numerach, żeby
+dotychczasowe callbacki nadal miały obsługę.
+
+W temacie Telegrama „Logi Awarie” odczytano zgłoszenia błędnie oznaczone NIE.
+Warsztatowa 4b, Hajduki 12, Nowa 2, Wiejska 2a i Radoszowska 139c istnieją
+na aktualnych listach produkcyjnych. Rozdzielona litera („4 b”), końcowy przecinek
+i wariant rozpoznawania mowy „przed” zamiast „przez” powodowały błędny podział
+ulicy i numerów. Deterministyczny parser uwzględnia teraz te przypadki, zanim AI
+mogłoby potraktować numer mieszkania jak budynek. Rębaczy 27 również jest na liście;
+starszy zapis z mieszkaniem jest objęty regresją parsera.
+
+Barlickiego 20, Granitowej 4 i Polaka 30 w Świętochłowicach nie ma w żadnej
+z porównanych list. Nie dopisano ich. Produkcyjna lista jest nowsza od lokalnego
+głównego katalogu: zawiera m.in. Radoszowską 139c. Nie zastąpiono jej starszą kopią.
 
 ## Co zmienia kod
 
@@ -86,7 +120,7 @@ kilka dopasowań i konflikt firm; niepotwierdzone adresy; rozłączenia przed i 
 przetwarzania AI; odmowa/nieprawidłowy wynik AI; wielokrotne webhooki potwierdzenia;
 SMS, przekierowania i błąd SMSAPI; długi Telegram; healthcheck.
 
-Wynik po poprawce kierowania i rozpoznawania adresów: **64 testy, 64 zaliczone,
+Wynik po poprawce z 10 grudnia: **112 testów, 112 zaliczonych,
 0 błędów, 0 pominiętych**. Obejmuje telefon i SMS dla adresu z kilku list,
 skrócone/pełne nazwy ulic, pierwszeństwo dokładnego adresu nad podobną ulicą,
 155 wpisów SM Barbara w pełnych rozmowach, 47 problematycznych odmian z 13 ulic
@@ -94,6 +128,12 @@ oraz przecinki i słowne numery budynku przy podawaniu mieszkania.
 Dokładny przypadek „Chorzów., Kalidego 87, mieszkania 18.” ma osobny test pełnej
 rozmowy, również z błędną propozycją AI: wynik to SM BARBARA, budynek 87,
 mieszkanie 18, Obsługiwany TAK, zgłoszenie dla pracowników i logów.
+Nowa rozmowa z osobnymi pytaniami została przeprowadzona przez lokalny HTTP
+dla wszystkich 952 wpisów produkcyjnych, z celowo błędną propozycją adresu AI.
+Każdy wpis po potwierdzeniu otrzymał TAK oraz po jednej wiadomości do pracowników
+i logów, z właściwym numerem budynku i bez dopisanego mieszkania. Dodatkowe testy
+obejmują pięć rzeczywistych odrzuceń z Telegrama, „Brak” i „none”, numery słowne
+PL/EN, ponawianie pytań po ciszy lub błędnym numerze, poprawkę adresu oraz rozłączenie.
 Sprawdzono również składnię modułów (`node --check`) i `git diff --check`.
 Parser wczytał 952 adresy z aktualnego `main`; pominięto wyłącznie nagłówek „ŚDSM”.
 
@@ -101,12 +141,14 @@ Testy atrap sprawdzają zachowanie aplikacji i wysyłane parametry. Nie dowodzą
 jakości rzeczywistej transkrypcji, głosu ani tłumaczenia modelu. Nie wykonano
 prawdziwych połączeń, wywołań OpenAI ani testowych wysyłek Telegram/SMS.
 
-## Railway — po przeglądzie zmiany
+## Railway — wdrożenie
 
-Sprawdzony stan 26 listopada 2026: projekt `content-nature`, środowisko
+Sprawdzony stan 10 grudnia 2026 przed nowym wdrożeniem: projekt `content-nature`, środowisko
 `production`, usługa `pogotowie`, źródło `chpogotowie/pogotowie@main`,
-region `us-west2`, jedna replika, ostatni deployment ma status `SUCCESS`.
-Nie zmieniono usługi, zmiennych ani deploymentu; nie ma oczekujących zmian konfiguracji.
+region `us-west2`, jedna replika, deployment `eb800f3` ma status `SUCCESS`.
+Publikacja na istniejącą gałąź `main` uruchamia autodeploy. Nie wymaga zmian
+zmiennych ani konfiguracji usługi. Końcowy status nowego deploymentu i `/health`
+należy sprawdzić po publikacji.
 
 1. Sprawdź PR i po akceptacji połącz go do `main` repozytorium
    `chpogotowie/pogotowie`. Połączenie PR może uruchomić istniejący autodeploy;

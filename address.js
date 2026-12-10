@@ -7,20 +7,26 @@ const COMPANY_FILES = [
 ];
 const normalize = value => String(value || '').toLowerCase().replace(/ł/g, 'l')
   .normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[.,]/g, ' ').replace(/\s+/g, ' ').trim();
-const cleanStreet = value => String(value || '').trim()
+const cleanCity = value => String(value || '').trim().replace(/[\s.,]+$/u, '');
+const cleanStreet = value => cleanCity(value)
   .replace(/^(?:ul\.?|ulica|al\.?|aleja|aleje|pl\.?|plac|os\.?|osiedle|street)\s+/i, '').trim();
-const number = value => String(value || '').toLowerCase().replace(/\s+/g, '').replace(/\.$/, '');
+const number = value => cleanCity(value).toLowerCase().replace(/\s+/g, '');
 const titles = new Set('dr doktora doktor ks ksiedza ksiadz sw swietego swietej gen generala general prof profesora profesor im imienia kard kardynala bp biskupa pralata mjr majora plk pulkownika kpt kapitana por porucznika inz inzyniera'.split(' '));
 const tokens = value => normalize(cleanStreet(value)).split(' ').filter(t => t && !titles.has(t));
 
 // Only the final number is the building: 11 in "11 Listopada 64/5" is street text.
 function splitStreet(value) {
-  const match = String(value || '').trim().match(/^(.*?)\s+(\d+[a-z]?)(?:\s*,?\s*(?:\/|przez|over|slash|m\.?|(?:(?:numer|nr\.?)\s+)?mieszkani(?:e|a|u|em)|lokal(?:u)?|apartment|apt\.?|flat|unit)\s*(?:(?:numer|nr\.?)\s*)?(\d+[a-z]?)|(?:\s+|\s*,\s*)(\d+[a-z]?))?\s*[.!]?$/iu);
+  // Speech recognition may separate a building's suffix ("4 b") and hear
+  // "przed" instead of "przez". Both remain subject to address confirmation.
+  // A standalone "m" between numbers labels the apartment, rather than a
+  // building suffix followed by an unlabelled apartment ("30 m 3").
+  const text = cleanCity(value).replace(/(\d+[a-z]?)\s+m\s+(?=\d)/giu, '$1 m. ');
+  const match = text.match(/^(.*?)\s+(\d+(?:\s*[a-z])?)(?:\s*,?\s*(?:\/|prze[zd]|over|slash|m\.?|(?:(?:numer|nr\.?)\s+)?mieszkani(?:e|a|u|em)|lokal(?:u)?|apartment|apt\.?|flat|unit)\s*(?:(?:numer|nr\.?)\s*)?(\d+(?:\s*[a-z])?)|(?:\s+|\s*,\s*)(\d+(?:\s*[a-z])?))?\s*[.!]?$/iu);
   if (!match) return null;
   const street = cleanStreet(match[1]);
   // A spoken building number may need AI conversion. Do not mistake the last
   // apartment number for the building by swallowing its marker into the street.
-  if (/(?:^|\s)(?:m\.|mieszkani(?:e|a|u|em)|lokal(?:u)?|apartment|apt\.?|flat|unit)(?:\s+(?:numer|nr\.?))?\s*$/iu.test(street)) return null;
+  if (/(?:^|\s)(?:prze[zd]|over|slash|m\.?|mieszkani(?:e|a|u|em)|lokal(?:u)?|apartment|apt\.?|flat|unit)(?:\s+(?:numer|nr\.?))?\s*$/iu.test(street)) return null;
   return { street, number: number(match[2]), flat: number(match[3] || match[4]) };
 }
 function parseLine(line, company) {
@@ -30,7 +36,7 @@ function parseLine(line, company) {
   if (!parts) return null;
   const street = splitStreet(parts[2]);
   if (!street || !street.street || street.flat) return null;
-  return { city: parts[1], street: street.street, number: street.number, company, raw };
+  return { city: cleanCity(parts[1]), street: street.street, number: street.number, company, raw };
 }
 function loadAddresses(directory = path.join(__dirname, 'adresy')) {
   // Missing lists are a startup failure, not an empty service area.
@@ -79,10 +85,12 @@ function findCandidates(data, addresses) {
   }).map(a => ({ ...a, approximate: city !== normalize(a.city) || !suffixMatch(street, tokens(a.street), false) }));
 }
 function formatAddress(data) {
-  return `${data.city || 'BRAK'}, ul. ${cleanStreet(data.street) || 'BRAK'} ${data.number || 'BRAK'}${data.flat ? `/${data.flat}` : ''}`;
+  const flat = number(data.flat);
+  const missingFlat = !flat || /^(?:brak(?:mieszkania|lokalu)?|bez(?:mieszkania|numeru)|niepodano|null|undefined)$/i.test(flat);
+  return `${cleanCity(data.city) || 'BRAK'} ul. ${cleanStreet(data.street) || 'BRAK'} ${number(data.number) || 'BRAK'}${missingFlat ? '' : ` / ${flat}`}`;
 }
 function sameAddress(a, b) {
   return normalize(a.city) === normalize(b.city) && number(a.number) === number(b.number)
     && (suffixMatch(tokens(a.street), tokens(b.street), false) || suffixMatch(tokens(b.street), tokens(a.street), false));
 }
-module.exports = { loadAddresses, findCandidates, formatAddress, splitStreet, normalize, cleanStreet, number, parseLine, sameAddress };
+module.exports = { loadAddresses, findCandidates, formatAddress, splitStreet, normalize, cleanCity, cleanStreet, number, parseLine, sameAddress };

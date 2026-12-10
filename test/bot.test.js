@@ -59,6 +59,21 @@ async function collect(f, { sid = 'CA-test', language = '2', city = 'Chorzów', 
   await f.post('/voice/krok4', { SpeechResult: problem }, sid);
   return f.post('/voice/przetworz', {}, sid);
 }
+async function collectSeparate(f, { sid = 'CA-separate', language = '1', city = 'Chorzów', street = 'Kalidego',
+  number = '87', flat = '18', problem = 'Zapowietrzony grzejnik.', phone = '+48000000009', stopAfter } = {}) {
+  const steps = [];
+  for (const [route, fields] of [
+    ['/voice', { From: phone }], ['/voice/language', { Digits: language }], ['/voice/menu', { Digits: '1' }],
+    ['/voice/awaria', {}], ['/voice/krok2', { SpeechResult: city }], ['/voice/ulica', { SpeechResult: street }],
+    ['/voice/numer-budynku', { SpeechResult: number }], ['/voice/numer-mieszkania', { SpeechResult: flat }],
+    ['/voice/krok4', { SpeechResult: problem }], ['/voice/przetworz', {}],
+  ]) {
+    const xml = await f.post(route, fields, sid);
+    steps.push({ route, xml });
+    if (route === stopAfter) break;
+  }
+  return { xml: steps.at(-1).xml, steps };
+}
 function assertLanguage(xml, language) {
   const tags = [...xml.matchAll(/<(Say|Gather)\b[^>]*>/g)].map(m => m[0]);
   assert.ok(tags.length);
@@ -115,7 +130,7 @@ for (const digit of ['1', '2']) test(`entire call speaks/recognizes chosen langu
   await f.app.locals.waitForIdle();
   const all = f.telegram().find(c => c.body.message_thread_id === 10).body.text;
   assert.match(all, /Nowe zgłoszenie \(tel\):/); assert.match(all, /Firma: SM BARBARA/);
-  assert.match(all, /Telefon: \+48000000009/); assert.match(all, /Adres: Chorzów, ul\. Księdza Antoniego Stabika 9\/13/);
+  assert.match(all, /Telefon: \+48000000009/); assert.match(all, /Adres: Chorzów ul\. Księdza Antoniego Stabika 9 \/ 13/);
   assert.match(all, /Awaria: Woda cieknie z rury\./); assert.match(all, /Obsługiwany: TAK/);
   assert.equal(f.telegram().length, 2);
 });
@@ -427,8 +442,8 @@ for (const item of BARBARA_PHONE_CASES) test(`Barbara phone regression: ${item.n
   assert.match(xml, /Potwierdzić|potwierdzić/);
   await f.post('/voice/potwierdz', { Digits: '1' }); await f.app.locals.waitForIdle();
   const text = assertRouting(f, 'TAK', 1, ['SM BARBARA']);
-  assert.ok(text.includes(`${item.street} ${item.number}${item.flat ? `/${item.flat}` : ''}`)
-    || item.street === 'Stabika' && text.includes(`Stabika ${item.number}/${item.flat}`));
+  assert.ok(text.includes(`${item.street} ${item.number}${item.flat ? ` / ${item.flat}` : ''}`)
+    || item.street === 'Stabika' && text.includes(`Stabika ${item.number} / ${item.flat}`));
 });
 
 test('comma apartment parsing preserves numbered streets, building letters and explicit separators', () => {
@@ -511,7 +526,7 @@ test('real Kalidego 87 mieszkania 18 phone report reaches Barbara workers despit
   assert.match(confirmation, /numer 87, mieszkanie 18/);
   await f.post('/voice/potwierdz', { Digits: '1' }); await f.app.locals.waitForIdle();
   const text = assertRouting(f, 'TAK', 1, ['SM BARBARA']);
-  assert.match(text, /Adres: Chorzów, ul\. Teodora Kalidego 87\/18(?:\n|$)/);
+  assert.match(text, /Adres: Chorzów ul\. Teodora Kalidego 87 \/ 18(?:\n|$)/);
   assert.match(text, /Awaria: Zapowietrzony grzejnik\.(?:\n|$)/);
   assert.match(text, /Oryginalne miasto: Chorzów\./);
   assert.match(text, /Oryginalna ulica i numery: Kalidego 87, mieszkania 18\./);
@@ -538,4 +553,215 @@ test('apartment grammatical forms keep Kalidego building 87 separate from apartm
   assert.deepEqual(splitStreet('11 Listopada 47, mieszkania 5.'), { street: '11 Listopada', number: '47', flat: '5' });
   assert.deepEqual(splitStreet('Główna 5A, lokalu 18.'), { street: 'Główna', number: '5a', flat: '18' });
   assert.deepEqual(splitStreet('Kalidego 87.'), { street: 'Kalidego', number: '87', flat: '' });
+});
+
+const WRONG_SEPARATE_DATA = { city: 'Katowice', street: 'Nieprawidłowa', number: '999', flat: '99', problem: 'Zapowietrzony grzejnik.' };
+
+for (const language of ['1', '2']) test(`separate address questions follow city, street, building, apartment, problem in language ${language}`, async t => {
+  const f = await fixture(t, { data: WRONG_SEPARATE_DATA });
+  const result = await collectSeparate(f, { language });
+  const expectations = [
+    ['/voice/awaria', '/voice/krok2', /miasto|city/i],
+    ['/voice/krok2', '/voice/ulica', /ulic|street/i],
+    ['/voice/ulica', '/voice/numer-budynku', /budyn|dom|building/i],
+    ['/voice/numer-budynku', '/voice/numer-mieszkania', /mieszkan|apartment/i],
+    ['/voice/numer-mieszkania', '/voice/krok4', /awari|fault|problem/i],
+  ];
+  for (const [route, action, prompt] of expectations) {
+    const xml = result.steps.find(step => step.route === route).xml;
+    assert.ok(xml.includes(`action="${env.BASE_URL}${action}"`), route);
+    assert.match(xml, prompt);
+    assert.match(xml, /input="speech"/);
+    assertLanguage(xml, language === '1' ? 'pl-PL' : 'en-US');
+  }
+  const apartmentQuestion = result.steps.find(step => step.route === '/voice/numer-budynku').xml;
+  assert.match(apartmentQuestion, language === '1' ? /brak/i : /none/i);
+  const aiInput = JSON.parse(f.http.calls.find(call => call.url.includes('openai.com')).body.messages[1].content);
+  assert.equal(aiInput.addressFormat, 'separate');
+  assert.equal(aiInput.street, 'Kalidego'); assert.equal(aiInput.number, '87'); assert.equal(aiInput.flat, '18');
+  const parsed = f.app.locals.sessions.get('CA-separate').parsed;
+  assert.equal(parsed.data.street, 'Kalidego'); assert.equal(parsed.data.number, '87'); assert.equal(parsed.data.flat, '18');
+});
+
+for (const [language, flat] of [['1', 'Brak.'], ['1', ' BRAK , '], ['2', 'none.']]) test(`explicit absent apartment ${JSON.stringify(flat)} overrides an invented model apartment`, async t => {
+  const f = await fixture(t, { data: WRONG_SEPARATE_DATA });
+  await collectSeparate(f, { language, flat });
+  assert.equal(f.app.locals.sessions.get('CA-separate').parsed.data.flat, '');
+  await f.post('/voice/potwierdz', { Digits: '1' }, 'CA-separate'); await f.app.locals.waitForIdle();
+  const text = assertRouting(f, 'TAK', 1, ['SM BARBARA']);
+  const address = text.match(/^Adres: (.*)$/m)[1];
+  assert.equal(address, 'Chorzów ul. Teodora Kalidego 87');
+  assert.doesNotMatch(address, /\/|brak|none|null|undefined/i);
+});
+
+const SEPARATE_REAL_REPORTS = [
+  { city: 'Ruda Śląska', street: 'Warsztatowa', number: '4 b.', flat: '10', expectedNumber: '4b', company: 'SDSM' },
+  { city: 'Świętochłowice', street: 'Hajduki', number: '12', flat: 'Brak', expectedNumber: '12', company: 'ADM 1 WSPOLNOTY' },
+  { city: 'Chorzów', street: 'Nowa', number: '2', flat: '63', expectedNumber: '2', company: 'SM BARBARA' },
+  { city: 'Chorzów', street: 'Wiejska', number: '2 a', flat: '2', expectedNumber: '2a', company: 'SM BARBARA' },
+  { city: 'Ruda Śląska', street: 'Radoszowska', number: '139 c', flat: '2', expectedNumber: '139c', company: 'SDSM' },
+];
+
+for (const item of SEPARATE_REAL_REPORTS) test(`separate real report: ${item.city} ${item.street} ${item.number} apartment ${item.flat}`, async t => {
+  assert.ok(findCandidates({ city: item.city, street: item.street, number: item.expectedNumber }, addresses)
+    .some(candidate => candidate.company === item.company), 'the expected serviced address must actually exist');
+  const f = await fixture(t, { data: WRONG_SEPARATE_DATA });
+  await collectSeparate(f, item);
+  const parsed = f.app.locals.sessions.get('CA-separate').parsed;
+  assert.equal(parsed.data.street, item.street);
+  assert.equal(parsed.data.number, item.expectedNumber);
+  assert.equal(parsed.data.flat, item.flat === 'Brak' ? '' : item.flat);
+  const original = JSON.parse(f.http.calls.find(call => call.url.includes('openai.com')).body.messages[1].content);
+  assert.equal(original.number, item.number); assert.equal(original.flat, item.flat);
+  await f.post('/voice/potwierdz', { Digits: '1' }, 'CA-separate'); await f.app.locals.waitForIdle();
+  const text = assertRouting(f, 'TAK', 1, [item.company]);
+  const address = text.match(/^Adres: (.*)$/m)[1];
+  assert.ok(address.endsWith(`${item.street} ${item.expectedNumber}${item.flat === 'Brak' ? '' : ` / ${item.flat}`}`));
+  assert.doesNotMatch(address, /,/);
+});
+
+test('a numeric street name remains wholly in the separate street field', async t => {
+  const f = await fixture(t, { data: { ...WRONG_SEPARATE_DATA, number: '11', flat: '64' } });
+  await collectSeparate(f, { street: '11 Listopada', number: '64', flat: '5' });
+  const parsed = f.app.locals.sessions.get('CA-separate').parsed;
+  assert.equal(parsed.data.street, '11 Listopada'); assert.equal(parsed.data.number, '64'); assert.equal(parsed.data.flat, '5');
+  await f.post('/voice/potwierdz', { Digits: '1' }, 'CA-separate'); await f.app.locals.waitForIdle();
+  assert.match(assertRouting(f, 'TAK', 1, ['SM BARBARA']), /Adres: Chorzów ul\. 11 Listopada 64 \/ 5(?:\n|$)/);
+});
+
+for (const [language, number, flat] of [
+  ['1', 'osiemdziesiąt siedem', 'osiemnaście'], ['2', 'eighty seven', 'eighteen'],
+]) test(`spoken separate building and apartment override wrong AI numbers in language ${language}`, async t => {
+  const f = await fixture(t, { data: WRONG_SEPARATE_DATA });
+  await collectSeparate(f, { language, number, flat });
+  const parsed = f.app.locals.sessions.get('CA-separate').parsed;
+  assert.equal(parsed.data.number, '87'); assert.equal(parsed.data.flat, '18');
+  await f.post('/voice/potwierdz', { Digits: '1' }, 'CA-separate'); await f.app.locals.waitForIdle();
+  assert.match(assertRouting(f, 'TAK', 1, ['SM BARBARA']), /Kalidego 87 \/ 18/);
+});
+
+for (const [route, field, action] of [
+  ['/voice/krok2', 'city', '/voice/krok2'], ['/voice/ulica', 'street', '/voice/ulica'],
+  ['/voice/numer-budynku', 'number', '/voice/numer-budynku'], ['/voice/numer-mieszkania', 'flat', '/voice/numer-mieszkania'],
+  ['/voice/krok4', 'problem', '/voice/krok4'],
+]) test(`separate silence at ${route} repeats the question and preserves saved ${field}`, async t => {
+  const f = await fixture(t, { data: WRONG_SEPARATE_DATA });
+  await collectSeparate(f);
+  const before = f.app.locals.sessions.get('CA-separate')[field];
+  assert.ok(before);
+  const aiBefore = f.http.calls.filter(call => call.url.includes('openai.com')).length;
+  const xml = await f.post(route, { SpeechResult: '   ' }, 'CA-separate');
+  assert.equal(f.app.locals.sessions.get('CA-separate')[field], before);
+  assert.ok(xml.includes(`action="${env.BASE_URL}${action}"`));
+  assert.equal(f.http.calls.filter(call => call.url.includes('openai.com')).length, aiBefore);
+  assert.equal(f.telegram().length, 0);
+});
+
+test('invalid or absent building answers re-prompt before any AI call', async t => {
+  const f = await fixture(t, { data: WRONG_SEPARATE_DATA });
+  await collectSeparate(f, { stopAfter: '/voice/ulica' });
+  for (const answer of ['Brak', 'nie wiem', '4/10']) {
+    const xml = await f.post('/voice/numer-budynku', { SpeechResult: answer }, 'CA-separate');
+    assert.ok(xml.includes(`action="${env.BASE_URL}/voice/numer-budynku"`), answer);
+    assert.ok(!f.app.locals.sessions.get('CA-separate').number);
+  }
+  assert.equal(f.http.calls.length, 0);
+});
+
+test('an unrecognized apartment answer is re-asked rather than interpreted as no apartment', async t => {
+  const f = await fixture(t, { data: WRONG_SEPARATE_DATA });
+  await collectSeparate(f, { stopAfter: '/voice/numer-budynku' });
+  const xml = await f.post('/voice/numer-mieszkania', { SpeechResult: 'nie wiem' }, 'CA-separate');
+  assert.ok(xml.includes(`action="${env.BASE_URL}/voice/numer-mieszkania"`));
+  assert.equal(f.app.locals.sessions.get('CA-separate').number, '87');
+  assert.equal(f.http.calls.length, 0);
+});
+
+test('correcting a separate address re-enters its fields while retaining caller identity', async t => {
+  const f = await fixture(t, { data: input => ({ ...WRONG_SEPARATE_DATA, problem: input.problem }) });
+  await collectSeparate(f, { phone: '+48000000004' });
+  await f.post('/voice/potwierdz', { Digits: '2' }, 'CA-separate');
+  await collectSeparate(f, { street: 'Nowa', number: '2', flat: '63', phone: '+48000000004' });
+  const session = f.app.locals.sessions.get('CA-separate');
+  assert.equal(session.callerPhone, '+48000000004');
+  assert.equal(session.parsed.original.addressFormat, 'separate');
+  assert.equal(session.parsed.data.number, '2'); assert.equal(session.parsed.data.flat, '63');
+  await f.post('/voice/potwierdz', { Digits: '1' }, 'CA-separate'); await f.app.locals.waitForIdle();
+  const text = assertRouting(f, 'TAK', 1, ['SM BARBARA']);
+  assert.match(text, /Telefon: \+48000000004(?:\n|$)/); assert.match(text, /Nowa 2 \/ 63/);
+});
+
+for (const stopAfter of ['/voice/krok2', '/voice/ulica', '/voice/numer-budynku', '/voice/numer-mieszkania']) test(`hangup during separate collection at ${stopAfter} retains a partial report`, async t => {
+  const f = await fixture(t, { data: WRONG_SEPARATE_DATA });
+  await collectSeparate(f, { number: '87', flat: 'Brak', stopAfter });
+  await f.post('/voice/status', { CallStatus: 'completed' }, 'CA-separate'); await f.app.locals.waitForIdle();
+  const text = assertRouting(f, 'NIEUSTALONE', 0);
+  assert.match(text, /Oryginalne miasto: Chorzów/);
+  assert.match(text, /Telefon: \+48000000009(?:\n|$)/);
+  const parsed = f.app.locals.sessions.get('CA-separate').parsed;
+  assert.equal(parsed.original.addressFormat, 'separate');
+  if (['/voice/numer-budynku', '/voice/numer-mieszkania'].includes(stopAfter)) assert.equal(parsed.data.number, '87');
+  if (stopAfter === '/voice/numer-mieszkania') assert.equal(parsed.data.flat, '');
+});
+
+test('a building repeated in the street answer is offered for explicit confirmation when separate numbers agree', async t => {
+  const f = await fixture(t, { data: WRONG_SEPARATE_DATA });
+  const { xml } = await collectSeparate(f, { city: 'Świętochłowice', street: 'Hajduki 12', number: '12', flat: 'Brak' });
+  const parsed = f.app.locals.sessions.get('CA-separate').parsed;
+  assert.ok(parsed.candidates.some(candidate => candidate.street === 'Hajduki' && candidate.number === '12' && candidate.approximate));
+  assert.equal(parsed.confirmed, false); assert.equal(f.telegram().length, 0);
+  assert.match(xml, /potwierdzić/);
+  await f.post('/voice/potwierdz', { Digits: '1' }, 'CA-separate'); await f.app.locals.waitForIdle();
+  assert.match(assertRouting(f, 'TAK', 1), /Adres: Świętochłowice ul\. Hajduki 12(?:\n|$)/);
+});
+
+test('a conflicting building in the street answer is not silently discarded', async t => {
+  const f = await fixture(t, { data: WRONG_SEPARATE_DATA });
+  await collectSeparate(f, { city: 'Świętochłowice', street: 'Hajduki 99', number: '12', flat: 'Brak' });
+  const parsed = f.app.locals.sessions.get('CA-separate').parsed;
+  assert.equal(parsed.candidates.length, 0);
+  assert.equal(parsed.data.street, 'Hajduki 99'); assert.equal(parsed.data.number, '12');
+  await f.post('/voice/potwierdz', { Digits: '1' }, 'CA-separate'); await f.app.locals.waitForIdle();
+  assertRouting(f, 'NIE', 0);
+});
+
+test('a known street ending in a number wins before any repeated-building fallback', async t => {
+  const f = await fixture(t, { data: WRONG_SEPARATE_DATA, addresses: [
+    { city: 'Chorzów', street: 'Dywizjonu 303', number: '303', company: 'PEŁNA NAZWA ULICY' },
+    { city: 'Chorzów', street: 'Dywizjonu', number: '303', company: 'SKRÓCONA NAZWA ULICY' },
+  ] });
+  await collectSeparate(f, { street: 'Dywizjonu 303', number: '303', flat: 'Brak' });
+  const parsed = f.app.locals.sessions.get('CA-separate').parsed;
+  assert.equal(parsed.data.street, 'Dywizjonu 303');
+  assert.equal(parsed.candidates.length, 1);
+  assert.equal(parsed.candidates[0].street, 'Dywizjonu 303'); assert.equal(parsed.candidates[0].approximate, false);
+  await f.post('/voice/potwierdz', { Digits: '1' }, 'CA-separate'); await f.app.locals.waitForIdle();
+  const text = assertRouting(f, 'TAK', 1, ['PEŁNA NAZWA ULICY']);
+  assert.doesNotMatch(text, /SKRÓCONA NAZWA ULICY/);
+});
+
+test('all 952 stored rows remain served through the separate phone questions despite wrong AI address fields', async t => {
+  assert.equal(addresses.length, 952);
+  const knownCompanies = new Set(addresses.map(address => address.company));
+  const f = await fixture(t, { data: WRONG_SEPARATE_DATA });
+  for (let index = 0; index < addresses.length; index++) {
+    const address = addresses[index], sid = `CA-separate-all-${index}`, before = f.telegram().length;
+    await collectSeparate(f, { sid, city: address.city, street: address.street, number: address.number,
+      flat: 'Brak', problem: WRONG_SEPARATE_DATA.problem });
+    const parsed = f.app.locals.sessions.get(sid).parsed;
+    assert.equal(parsed.data.number, address.number, address.raw);
+    assert.equal(parsed.data.flat, '', address.raw);
+    assert.ok(parsed.candidate && knownCompanies.has(parsed.candidate.company), address.raw);
+    await f.post('/voice/potwierdz', { Digits: '1' }, sid); await f.app.locals.waitForIdle();
+    const sent = f.telegram().slice(before);
+    assert.equal(sent.filter(call => call.body.message_thread_id === 20).length, 1, address.raw);
+    assert.equal(sent.filter(call => call.body.message_thread_id === 10).length, 1, address.raw);
+    for (const call of sent) {
+      assert.match(call.body.text, /Obsługiwany: TAK(?:\n|$)/, address.raw);
+      assert.ok(call.body.text.includes(`Firma: ${parsed.candidate.company}\n`), address.raw);
+      const rendered = call.body.text.match(/^Adres: (.*)$/m)[1];
+      assert.ok(rendered.endsWith(` ${address.number}`), address.raw);
+      assert.doesNotMatch(rendered, /\/|\bbrak\b|\bnone\b/i, address.raw);
+    }
+  }
 });
