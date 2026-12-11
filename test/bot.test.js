@@ -28,7 +28,7 @@ function fakeHttp(options = {}) {
     }
     if (url === 'https://api.smsapi.pl/sms.do') {
       if (options.smsError) throw new Error('fake sms unavailable');
-      return { data: { ok: true } };
+      return { data: { count: 1, list: [{ id: 'fake-sms-id', error: null }] } };
     }
     if (url === 'https://api.telegram.org/botfake-test-token/sendMessage') return { data: { ok: true } };
     throw new Error(`UNEXPECTED SERVICE: ${url}`);

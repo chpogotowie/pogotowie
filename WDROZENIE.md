@@ -1,9 +1,40 @@
 # Bot pogotowia: wdrożenie i weryfikacja
 
-Bieżąca poprawka powstała na bazie `main`, commit `eb800f3`, w gałęzi
-`codex/separate-address-questions-2026-12-10`. Zachowuje istniejącą obsługę języków
+Bieżąca poprawka powstała na bazie `main`, commit `fc6a49f`, w gałęzi
+`codex/verify-delivery-2026-12-11`. Zachowuje istniejącą obsługę języków
 i potwierdzania adresów. Nie zmienia plików `adresy/` ani przypisań firm.
 `Pacoca_fixed.sol` jest poza zakresem zmiany.
+
+## Weryfikacja rzeczywistego działania — 11 grudnia 2026
+
+- W logach HTTP Railway potwierdzono rzeczywiste połączenie z 10 grudnia,
+  19:34–19:36 czasu Warszawy: Twilio przeszedł przez wszystkie nowe pytania,
+  przetwarzanie oraz potwierdzenie. Zgłoszenie `Chorzów ul. Chałupki 15 / 4`,
+  SM BARBARA, Obsługiwany TAK, odczytano zarówno w „Awarie”, jak i „Logi Awarie”.
+- Na działającym serwerze przeprowadzono cztery dodatkowe scenariusze do etapu
+  odczytu adresu, z rzeczywistym OpenAI: Warsztatowa 4b/10, Hajduki 12/Brak,
+  Kalidego 87/18 z liczbami słownymi i 11 Listopada 64/none w języku angielskim.
+  Wszystkie odczytały poprawny budynek i mieszkanie; próby nie finalizowały zgłoszeń.
+- Dzisiejsze żądania Twilio docierały do menu, ale nie do zbierania adresu.
+  Same logi HTTP nie pokazują naciśniętych klawiszy, więc nie ustalają przyczyny
+  zakończenia rozmów. Dodano zdarzenia `call_started`, `language_menu` i
+  `service_menu` z anonimowym identyfikatorem rozmowy i wyborem
+  `report`/`consultant`/`empty`/`invalid`. Nie zawierają numerów telefonu ani wypowiedzi.
+- Poprawiono utratę nowych odpowiedzi po rozłączeniu w trakcie poprawiania adresu:
+  najnowsze częściowe dane mają pierwszeństwo, zamiast przywracania odrzuconego adresu.
+- Chwilowe błędy Telegrama mają do trzech prób na bieżącą część wiadomości;
+  wcześniej dostarczone części i poprawnie działające kanały nie są wysyłane ponownie.
+- SMSAPI sprawdza również błędy w treści odpowiedzi HTTP 200 oraz potwierdzenie
+  przyjęcia wiadomości. Wybrane jawne błędy przejściowe mają do trzech prób.
+  Timeout bez pewnej odpowiedzi pozostaje błędem niepewnego dostarczenia,
+  bez automatycznego powielania SMS-a. Błąd SMS nadal nie blokuje Telegrama.
+- Powtórzone webhooki SMS o tym samym MessageSid/SmsSid są pomijane przez 24 godziny
+  w aktualnym procesie. Osobne wiadomości o identycznej treści nadal są przyjmowane.
+- Numer mieszkania z SMS jest porównywany z tekstem: zmieniony, pominięty lub
+  dopisany przez AI numer wymaga weryfikacji i nie trafia do pracowników jako pewny.
+- „w Rudzie Śląskiej” i słowne daty „pierwszego Maja”, „trzeciego Maja”,
+  „jedenastego Listopada” mogą wskazać odpowiedni wpis na istniejących listach,
+  nadal z potwierdzeniem głosowym. List adresowych nie zmieniono.
 
 ## Osobne pytania o adres — 10 grudnia 2026
 
@@ -120,7 +151,7 @@ kilka dopasowań i konflikt firm; niepotwierdzone adresy; rozłączenia przed i 
 przetwarzania AI; odmowa/nieprawidłowy wynik AI; wielokrotne webhooki potwierdzenia;
 SMS, przekierowania i błąd SMSAPI; długi Telegram; healthcheck.
 
-Wynik po poprawce z 10 grudnia: **112 testów, 112 zaliczonych,
+Wynik po poprawce z 11 grudnia: **172 testy, 172 zaliczone,
 0 błędów, 0 pominiętych**. Obejmuje telefon i SMS dla adresu z kilku list,
 skrócone/pełne nazwy ulic, pierwszeństwo dokładnego adresu nad podobną ulicą,
 155 wpisów SM Barbara w pełnych rozmowach, 47 problematycznych odmian z 13 ulic
@@ -134,18 +165,24 @@ Każdy wpis po potwierdzeniu otrzymał TAK oraz po jednej wiadomości do pracown
 i logów, z właściwym numerem budynku i bez dopisanego mieszkania. Dodatkowe testy
 obejmują pięć rzeczywistych odrzuceń z Telegrama, „Brak” i „none”, numery słowne
 PL/EN, ponawianie pytań po ciszy lub błędnym numerze, poprawkę adresu oraz rozłączenie.
+Regresje z 11 grudnia obejmują też utrzymanie nowych danych podczas rozłączenia
+w trakcie poprawki, naturalne odmiany adresów, deduplikację SMS, zgodność mieszkania
+z SMS, błędy SMSAPI w HTTP 200, ograniczone ponawianie kanałów i części Telegrama
+oraz logi menu bez danych osobowych.
 Sprawdzono również składnię modułów (`node --check`) i `git diff --check`.
 Parser wczytał 952 adresy z aktualnego `main`; pominięto wyłącznie nagłówek „ŚDSM”.
 
 Testy atrap sprawdzają zachowanie aplikacji i wysyłane parametry. Nie dowodzą
-jakości rzeczywistej transkrypcji, głosu ani tłumaczenia modelu. Nie wykonano
-prawdziwych połączeń, wywołań OpenAI ani testowych wysyłek Telegram/SMS.
+jakości rzeczywistej transkrypcji ani głosu. Osobne kontrole produkcyjne opisane
+na początku dokumentu korzystały z rzeczywistego OpenAI oraz istniejącego
+połączenia Twilio i jego zgłoszenia w Telegramie. Nie wykonywano nowych
+połączeń telefonicznych ani testowych wysyłek Telegram/SMS.
 
 ## Railway — wdrożenie
 
-Sprawdzony stan 10 grudnia 2026 przed nowym wdrożeniem: projekt `content-nature`, środowisko
+Sprawdzony stan 11 grudnia 2026 przed nowym wdrożeniem: projekt `content-nature`, środowisko
 `production`, usługa `pogotowie`, źródło `chpogotowie/pogotowie@main`,
-region `us-west2`, jedna replika, deployment `eb800f3` ma status `SUCCESS`.
+region `us-west2`, jedna replika, deployment `fc6a49f` ma status `SUCCESS`.
 Publikacja na istniejącą gałąź `main` uruchamia autodeploy. Nie wymaga zmian
 zmiennych ani konfiguracji usługi. Końcowy status nowego deploymentu i `/health`
 należy sprawdzić po publikacji.
@@ -201,8 +238,9 @@ ustawienia w tej aplikacji.
    `language=pl-PL` albo `en-US`, `speechTimeout=2`, poprawne `action` i
    `actionOnEmptyResult=true`. Głosy: `Polly.Ewa` i `Polly.Joanna`.
    Początkowe menu językowe zawiera oba języki; dalsze komunikaty wyłącznie wybrany.
-5. Po wdrożeniu rzeczywisty test rozmowy i dostarczania do Telegrama wymaga
-   osobnego uzgodnienia. W tej zmianie takich testów nie wykonano.
+5. Faktycznie zakończony przebieg połączenia i dostarczenie do obu tematów Telegrama
+   potwierdzono dla zgłoszenia z 10 grudnia, 19:36. Dodatkowe kontrole HTTP
+   zatrzymują się na potwierdzeniu i nie tworzą testowych zgłoszeń.
 
 ## Ograniczenia operacyjne i cofnięcie
 

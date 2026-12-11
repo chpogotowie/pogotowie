@@ -69,13 +69,31 @@ function suffixMatch(a, b, fuzzy) {
   if (!a.length || a.length > b.length) return false;
   return a.every((t, i) => tokenMatches(t, b[b.length - a.length + i], fuzzy));
 }
+function cityMatches(spoken, stored) {
+  // The multi-word locative cannot be handled by stripping one word ending.
+  // Keep the alias specific to Ruda Śląska instead of broadening city fuzziness.
+  return tokenMatches(spoken, stored, true)
+    || spoken === stored.replace(/ow$/, 'owie').replace(/ice$/, 'icach')
+    || spoken === 'rudzie slaskiej' && stored === 'ruda slaska';
+}
+const SPOKEN_DATE_STREETS = new Map([
+  ['pierwszego maja', '1 maja'], ['pierwszy maja', '1 maja'],
+  ['trzeciego maja', '3 maja'], ['trzeci maja', '3 maja'],
+  ['jedenastego listopada', '11 listopada'], ['jedenasty listopada', '11 listopada'],
+]);
 function findCandidates(data, addresses) {
   if (!data.city || !data.street || !data.number) return [];
   const city = normalize(data.city).replace(/^(?:w|we|in)\s+/, '');
   const street = tokens(data.street.replace(/^(?:na|przy|on)\s+(?:ulicy\s+)?/i, ''));
-  const hits = addresses.filter(a => number(a.number) === number(data.number)
-    && (tokenMatches(city, normalize(a.city), true) || city === normalize(a.city).replace(/ow$/, 'owie').replace(/ice$/, 'icach'))
-    && (suffixMatch(street, tokens(a.street), true) || suffixMatch(tokens(a.street), street, true)));
+  const area = addresses.filter(a => number(a.number) === number(data.number) && cityMatches(city, normalize(a.city)));
+  let hits = area.filter(a => suffixMatch(street, tokens(a.street), true) || suffixMatch(tokens(a.street), street, true));
+  if (!hits.length) {
+    // Recognition may spell out a date in an otherwise correct street name.
+    // Only offer the corresponding stored date street after ordinary matching
+    // failed. Existing word street names and different dates stay distinct.
+    const dateStreet = SPOKEN_DATE_STREETS.get(street.join(' '));
+    if (dateStreet) hits = area.filter(a => tokens(a.street).join(' ') === dateStreet);
+  }
   const unique = [...new Map(hits.map(a => [`${normalize(a.city)}|${normalize(a.street)}|${a.number}|${a.company}`, a])).values()];
   // Fold a short/full alias only if its expansion is unique, within one company.
   return unique.filter(a => {

@@ -3,6 +3,7 @@ require('dotenv').config();
 const express = require('express');
 const { VoiceResponse } = require('twilio').twiml;
 const axios = require('axios');
+const { createHash } = require('node:crypto');
 const { loadAddresses, findCandidates, formatAddress, normalize, sameAddress, splitStreet } = require('./address');
 const { extractData, fallbackData } = require('./ai');
 const { parseSpokenNumber } = require('./spoken-number');
@@ -63,11 +64,18 @@ function phoneInput(s) {
     problem: s.problem || '' };
 }
 
-function createApp({ env = process.env, http = axios, addresses = loadAddresses(), logger = console } = {}) {
+function createApp({ env = process.env, http = axios, addresses = loadAddresses(), logger = console,
+  retryDelay = 250, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
   const app = express();
   app.use(express.urlencoded({ extended: false })); app.use(express.json());
   const base = (env.BASE_URL || 'https://pogotowie-production.up.railway.app').replace(/\/$/, '');
   const sessions = new Map(), pending = new Set();
+  const smsClaims = new Map();
+  const smsRetentionMs = 24 * 3600000;
+  const pruneSmsClaims = () => {
+    const cutoff = Date.now() - smsRetentionMs;
+    for (const [id, claim] of smsClaims) if (!claim.inFlight && claim.createdAt <= cutoff) smsClaims.delete(id);
+  };
   const excluded = (env.EXCLUDED_NUMBERS || '').split(',').map(s => s.trim()).filter(Boolean);
   const consultant = env.CONSULTANT_PHONE || env.FORWARD_TO;
   const say = (xml, s, text) => xml.say(LANG[s.language || 'pl'], text);
@@ -87,25 +95,82 @@ function createApp({ env = process.env, http = axios, addresses = loadAddresses(
     pending.add(promise); promise.finally(() => pending.delete(promise)).catch(() => {}); return promise;
   };
   const safeLog = (service, err) => logger.error(`${service}: ${err.code || err.response?.status || 'FAILED'}`);
+  const logMenu = (req, event, choice = '') => {
+    const call = createHash('sha256').update(String(req.body.CallSid || '')).digest('hex').slice(0, 12);
+    // Track menu progress without phone numbers, addresses or speech contents.
+    logger.info?.(`${event} call=${call}${choice ? ` choice=${choice}` : ''}`);
+  };
   const arrival = () => new Date(Date.now() + (Number(env.DOJAZD_MINUT) || 60) * 60000)
     .toLocaleTimeString('pl-PL', { timeZone: 'Europe/Warsaw', hour: '2-digit', minute: '2-digit', hour12: false });
 
+  const transientNetworkErrors = new Set(['ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'ERR_NETWORK']);
+  const responseStatus = err => Number(err.response?.status || 0);
+  async function retryNotification(send, retryable) {
+    for (let attempt = 0; ; attempt++) {
+      try { return await send(); }
+      catch (err) {
+        const retryAfter = Number(err.response?.data?.parameters?.retry_after ?? err.response?.headers?.['retry-after'] ?? 0) * 1000;
+        const wait = Math.max(Math.max(0, Number(retryDelay) || 0) * 2 ** attempt, Number.isFinite(retryAfter) ? retryAfter : 0);
+        // Never start a new budget on a webhook retry or wait indefinitely for rate limits.
+        if (attempt >= 2 || !retryable(err) || wait > 30000) throw err;
+        await sleep(wait);
+      }
+    }
+  }
   async function telegram(text, thread) {
     const payload = { chat_id: env.TELEGRAM_CHAT_ID, text };
     if (thread) payload.message_thread_id = Number(thread);
     // Telegram accepts up to 4096 characters; retain long original reports in parts.
     const chars = Array.from(text);
     for (let i = 0; i < chars.length; i += 4000) {
-      const result = await http.post(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`,
-        { ...payload, text: chars.slice(i, i + 4000).join('') }, { timeout: 10000 });
-      if (!result.data?.ok) throw new Error('TELEGRAM_REJECTED');
+      // Retry the current part only: previous successful parts are not resent.
+      await retryNotification(async () => {
+        const result = await http.post(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`,
+          { ...payload, text: chars.slice(i, i + 4000).join('') }, { timeout: 10000 });
+        if (!result.data?.ok) throw Object.assign(new Error('TELEGRAM_REJECTED'), {
+          code: 'TELEGRAM_REJECTED', response: { status: result.data?.error_code || result.status, data: result.data },
+        });
+      }, err => responseStatus(err) === 429 || responseStatus(err) >= 500 && responseStatus(err) <= 599
+        || !err.response && transientNetworkErrors.has(err.code));
     }
   }
   async function sms(phone, text) {
     if (!phone) return;
-    await http.post('https://api.smsapi.pl/sms.do', new URLSearchParams({
-      to: phone.replace(/^\+/, ''), message: text, format: 'json', encoding: 'utf-8',
-    }), { headers: { Authorization: `Bearer ${env.SMSAPI_TOKEN}`, 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: 10000 });
+    await retryNotification(async () => {
+      try {
+        const result = await http.post('https://api.smsapi.pl/sms.do', new URLSearchParams({
+          to: phone.replace(/^\+/, ''), message: text, format: 'json', encoding: 'utf-8',
+        }), { headers: { Authorization: `Bearer ${env.SMSAPI_TOKEN}`, 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: 10000 });
+        let data = result.data;
+        if (typeof data === 'string') {
+          const failure = data.trim().match(/^ERROR\s*:\s*(\d+)\b/i);
+          if (failure) data = { error: Number(failure[1]) };
+          else if (/^\s*OK:/i.test(data)) return;
+          else { try { data = JSON.parse(data); } catch { data = null; } }
+        }
+        const list = Array.isArray(data?.list) ? data.list : [];
+        const apiError = [data?.error, ...list.map(item => item?.error)]
+          .find(value => value != null && value !== '' && Number(value) !== 0);
+        if (apiError != null) {
+          // SMSAPI documents 200/202 as failed submissions that may be retried.
+          // Auth/number errors are terminal; any partially accepted batch is never repeated.
+          const partial = Number(data?.count) > 0 || list.some(item => item?.id && (item.error == null || Number(item.error) === 0));
+          throw Object.assign(new Error('SMSAPI_REJECTED'), {
+            code: /^\d+$/.test(String(apiError)) ? `SMSAPI_${apiError}` : 'SMSAPI_REJECTED',
+            smsApiFailure: true, retryableSms: !partial && [200, 202].includes(Number(apiError)), deliveryUncertain: partial,
+          });
+        }
+        const accepted = Number(data?.count) > 0 && list.some(item => String(item?.id ?? '').trim()
+          && (item.error == null || Number(item.error) === 0));
+        if (!accepted)
+          throw Object.assign(new Error('SMSAPI_INVALID_RESPONSE'), { code: 'SMSAPI_INVALID_RESPONSE', smsApiFailure: true, deliveryUncertain: true });
+      } catch (err) {
+        // A timeout may happen after the provider accepted the POST. Do not send it twice.
+        if (!err.smsApiFailure && (!err.response || [408, 504].includes(responseStatus(err)))) err.deliveryUncertain = true;
+        throw err;
+      }
+    }, err => !err.deliveryUncertain && (err.retryableSms || responseStatus(err) === 429
+      || responseStatus(err) >= 500 && responseStatus(err) <= 599 && responseStatus(err) !== 504));
   }
   function report(s, source) {
     const p = s.parsed;
@@ -142,6 +207,7 @@ function createApp({ env = process.env, http = axios, addresses = loadAddresses(
     const results = await Promise.allSettled(jobs);
     results.forEach((r, i) => { if (r.status === 'rejected') safeLog(i === jobs.length - 1 ? 'SMS' : 'Telegram', r.reason); });
     s.notificationFailed = results.some(r => r.status === 'rejected');
+    s.notificationUncertain = results.some(r => r.status === 'rejected' && r.reason.deliveryUncertain);
   }
   function languageMenu(xml) {
     const g = gather(xml, '/voice/language');
@@ -192,6 +258,7 @@ function createApp({ env = process.env, http = axios, addresses = loadAddresses(
   app.use('/voice', (req, res, next) => { if (!req.body.CallSid) return res.status(400).send('CallSid required'); next(); });
   app.post('/voice', (req, res) => {
     const xml = new VoiceResponse();
+    logMenu(req, 'call_started');
     if (excluded.includes(req.body.From || '')) { if (env.FORWARD_TO) xml.dial(env.FORWARD_TO); else xml.hangup(); }
     else { const s = session(req); if (s.language) serviceMenu(xml, s); else languageMenu(xml); }
     reply(res, xml);
@@ -204,10 +271,13 @@ function createApp({ env = process.env, http = axios, addresses = loadAddresses(
       else if (++s.languageAttempts >= 2) s.language = 'pl';
     }
     if (s.language) serviceMenu(xml, s); else languageMenu(xml);
+    logMenu(req, 'language_menu', s.language || 'retry');
     reply(res, xml);
   });
   app.post('/voice/menu', (req, res) => {
     const s = session(req), xml = new VoiceResponse();
+    logMenu(req, 'service_menu', req.body.Digits === '1' ? 'report'
+      : req.body.Digits === '2' && consultant ? 'consultant' : req.body.Digits ? 'invalid' : 'empty');
     if (req.body.Digits === '1') redirect(xml, '/voice/awaria');
     else if (req.body.Digits === '2' && consultant) {
       say(xml, s, tr(s, 'consultant'));
@@ -297,18 +367,60 @@ function createApp({ env = process.env, http = axios, addresses = loadAddresses(
     const s = sessions.get(req.body.CallSid);
     if (s && ['completed', 'canceled', 'failed', 'busy', 'no-answer'].includes(req.body.CallStatus)) {
       s.ended = true;
-      if (!s.parsed && s.previousParsed && !s.processing) s.parsed = s.previousParsed;
-      if (!s.parsed && !s.processing && (s.city || s.street || s.problem)) {
-        const original = phoneInput(s);
-        s.parsed = prepare(fallbackData(original), original, ['rozmowa przerwana przed odczytem i potwierdzeniem danych']);
+      if (!s.parsed && !s.processing) {
+        // A correction may already contain new answers. Keep those answers;
+        // restore the rejected address only if no replacement was supplied.
+        if (s.city || s.street || s.number || s.flat || s.problem) {
+          const original = phoneInput(s);
+          s.parsed = prepare(fallbackData(original), original, ['rozmowa przerwana przed odczytem i potwierdzeniem danych']);
+        } else if (s.previousParsed) s.parsed = s.previousParsed;
       }
       if (s.parsed && !s.notified) track(notify(s));
     }
     res.sendStatus(204);
   });
+  function smsApartmentIssues(text, data) {
+    const literal = normalize(text);
+    const compactNumber = value => String(value || '').toLowerCase().replace(/\s+/g, '');
+    const marker = '(?:(?:numer|nr)\\s+)?(?:mieszkani(?:e|a|u|em)|lokal(?:u)?|apartment|apt|flat|unit)';
+    const adjacentMarker = `(?:${marker}|m)`;
+    // A separated suffix is allowed, but common Polish prepositions following
+    // an apartment ("18 z klatki", "18 i ...", "18 w ...") are not letters.
+    const flatToken = '\\d+(?:[a-z]|\\s+(?![iwz](?=\\s|$))[a-z])?';
+    const flats = new Set();
+    const issues = [];
+    const street = normalize(data.street);
+    if (street) {
+      const escapedStreet = street.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+      // Only address-adjacent pairs are interpreted here; a fault description
+      // containing e.g. "24/7" is not an apartment specification.
+      const pairs = new RegExp(`(?:^|[^a-z0-9])${escapedStreet}\\s+(\\d+(?:\\s*[a-z])?)\\s*(?:/|przez|${adjacentMarker})\\s*(?:(?:numer|nr)\\s*)?(${flatToken})(?=$|[^a-z0-9])`, 'gi');
+      for (const match of literal.matchAll(pairs)) {
+        if (compactNumber(match[1]) !== compactNumber(data.number)) issues.push('numer budynku przy numerze mieszkania z SMS wymaga weryfikacji');
+        flats.add(compactNumber(match[2]));
+      }
+    }
+    // Short "m" is meaningful only next to the address; elsewhere "m2" can
+    // describe the area of a leak rather than an apartment number.
+    const labelled = new RegExp(`(?:^|[^a-z0-9])${marker}\\s*(?:(?:numer|nr)\\s*)?(${flatToken})(?=$|[^a-z0-9])`, 'gi');
+    for (const match of literal.matchAll(labelled)) flats.add(compactNumber(match[1]));
+    const flat = compactNumber(data.flat);
+    if (flats.size > 1 || flats.size === 1 && !flats.has(flat)) issues.push('numer mieszkania z SMS jest inny lub został pominięty przez AI');
+    else if (!flats.size && flat) issues.push('numer mieszkania odczytany przez AI nie ma jednoznacznego potwierdzenia w SMS');
+    return [...new Set(issues)];
+  }
+
   app.post('/sms', (req, res) => {
+    const receivedId = [req.body.MessageSid, req.body.SmsSid].find(value => typeof value === 'string' && value.trim());
+    const id = receivedId?.trim();
+    pruneSmsClaims();
     res.type('text/xml').send('<Response></Response>');
-    track((async () => {
+    if (id && smsClaims.has(id)) return;
+    // Claim synchronously before any AI/network await. Missing IDs deliberately
+    // retain compatibility and are never deduplicated by phone or message text.
+    const claim = id ? { createdAt: Date.now(), inFlight: true } : null;
+    if (claim) smsClaims.set(id, claim);
+    const processing = (async () => {
       const original = { source: 'sms', text: req.body.Body || '' };
       const s = { callerPhone: req.body.From || '', language: 'pl' };
       try {
@@ -320,6 +432,7 @@ function createApp({ env = process.env, http = axios, addresses = loadAddresses(
           p.issues.push('nazwy adresu odczytane przez AI nie występują dosłownie w SMS');
         if (p.data.number && !new RegExp(`(^|[^0-9a-z])${p.data.number}($|[^0-9a-z])`, 'i').test(literal))
           p.issues.push('numer budynku z SMS wymaga weryfikacji');
+        p.issues.push(...smsApartmentIssues(original.text, p.data));
         const candidate = uniqueLiteralCandidate(p);
         if (candidate && p.issues.length === 0) {
           p.candidate = candidate; p.confirmed = true;
@@ -331,11 +444,13 @@ function createApp({ env = process.env, http = axios, addresses = loadAddresses(
         s.parsed = prepare({ city: '', street: '', number: '', flat: '', problem: 'Nie udało się odczytać SMS; patrz oryginał.' }, original, ['błąd odczytu AI']);
       }
       await notify(s, 'SMS');
-    })().catch(err => safeLog('SMS handler', err)));
+    })().catch(err => safeLog('SMS handler', err)).finally(() => { if (claim) claim.inFlight = false; });
+    track(processing);
   });
   app.locals.sessions = sessions;
   app.locals.pruneSessions = () => {
     for (const [sid, s] of sessions) if (s.updatedAt < Date.now() - 24 * 3600000) sessions.delete(sid);
+    pruneSmsClaims();
   };
   app.locals.waitForIdle = async () => { while (pending.size) await Promise.allSettled([...pending]); };
   return app;
